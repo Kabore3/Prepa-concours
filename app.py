@@ -8,9 +8,6 @@ st.set_page_config(
     layout="wide"
 )
 
-# BANQUE DE QUESTIONS DE DEMONSTRATION
-# Les sources documentaires et l'IA seront connectées ensuite.
-
 QUESTIONS = [
     {
         "matiere": "Histoire",
@@ -33,7 +30,7 @@ QUESTIONS = [
         "question": "Quel est le pluriel de « cheval » ?",
         "options": ["Chevals", "Chevaux", "Chevaus", "Chevales"],
         "answer": "Chevaux",
-        "explanation": "Le nom cheval forme son pluriel en chevaux.",
+        "explanation": "Le pluriel de cheval est chevaux.",
         "source": "Question de démonstration"
     },
     {
@@ -124,6 +121,7 @@ if "exam" not in st.session_state:
 if "submitted" not in st.session_state:
     st.session_state.submitted = False
 
+
 # ACCUEIL
 if st.session_state.exam is None:
 
@@ -138,15 +136,9 @@ if st.session_state.exam is None:
         set(q["matiere"] for q in QUESTIONS)
     )
 
-    matiere = st.selectbox(
-        "Choisir les matières",
-        matieres
-    )
+    matiere = st.selectbox("Choisir les matières", matieres)
 
-    nombre = st.selectbox(
-        "Nombre de questions",
-        [5, 10]
-    )
+    nombre = st.selectbox("Nombre de questions", [5, 10])
 
     if st.button("🚀 Commencer l'examen", use_container_width=True):
 
@@ -171,6 +163,7 @@ if st.session_state.exam is None:
 
         st.rerun()
 
+
 # EXAMEN
 else:
 
@@ -181,9 +174,10 @@ else:
         st.subheader("📝 Épreuve de concours")
 
         st.write(f"Nombre de questions : {len(exam)}")
+
         st.warning(
-            "Les réponses et les corrections seront "
-            "affichées uniquement après la soumission."
+            "Les corrections seront affichées uniquement "
+            "après la soumission."
         )
 
         with st.form("exam_form"):
@@ -194,12 +188,12 @@ else:
                 st.write(q["question"])
 
                 st.radio(
-    "Réponses",
-    q["options"],
-    index=None,
-    key=f"answer_{i}",
-    label_visibility="collapsed"
-)
+                    "Réponses",
+                    q["options"],
+                    index=None,
+                    key=f"answer_{i}",
+                    label_visibility="collapsed"
+                )
 
                 st.divider()
 
@@ -208,69 +202,88 @@ else:
                 use_container_width=True
             )
 
-            if envoyer:
-                st.session_state.submitted = True
-                st.rerun()
+        if envoyer:
+            st.session_state.submitted = True
+            st.rerun()
 
-   
+
     # CORRECTION FINALE
-    bonnes = 0
-    erreurs = []
-
-    for i, q in enumerate(exam):
-        reponse = st.session_state.get(f"answer_{i}")
-
-        if reponse == q["answer"]:
-            bonnes += 1
-        else:
-            erreurs.append((i, q, reponse))
-
-    total = len(exam)
-    note = (bonnes / total) * 20
-
-    st.subheader("📊 Résultats de ton examen")
-
-    st.metric("Note finale sur 20", f"{note:.2f}/20")
-
-    col1, col2 = st.columns(2)
-
-    col1.metric("Bonnes réponses", f"{bonnes}/{total}")
-    col2.metric("Erreurs", f"{len(erreurs)}/{total}")
-
-    st.divider()
-
-    st.subheader("📚 Révision des erreurs")
-
-    if erreurs:
-        st.write(
-            f"Tu as {len(erreurs)} question(s) à revoir."
-        )
-
-        for i, q, reponse in erreurs:
-
-    st.markdown(f"### Question {i + 1} — {q['matiere']}")
-
-    st.write(q["question"])
-
-    st.error(f"Ta réponse : {reponse or 'Aucune réponse'}")
-
-    st.success(f"Bonne réponse : {q['answer']}")
-
-    st.write(f"**Explication :** {q['explanation']}")
-
-    st.caption(f"Source : {q['source']}")
-
-    st.divider()
-
     else:
-        st.success(
-            "Félicitations ! Tu as répondu correctement "
-            "à toutes les questions."
-        )
 
-    st.divider()
+        bonnes = 0
+        erreurs = []
 
-    if st.button("🔄 Nouvel examen", use_container_width=True):
-        st.session_state.exam = None
-        st.session_state.submitted = False
-        st.rerun()
+        for i, q in enumerate(exam):
+
+            reponse = st.session_state.get(f"answer_{i}")
+
+            if reponse == q["answer"]:
+                bonnes += 1
+            else:
+                erreurs.append((i, q, reponse))
+
+        total = len(exam)
+        note = (bonnes / total) * 20
+
+        st.subheader("📊 Résultats de ton examen")
+
+        st.metric("Note finale sur 20", f"{note:.2f}/20")
+
+        col1, col2 = st.columns(2)
+
+        col1.metric("Bonnes réponses", f"{bonnes}/{total}")
+        col2.metric("Erreurs", f"{len(erreurs)}/{total}")
+
+        st.divider()
+
+        st.subheader("📚 Révision des erreurs")
+
+        if erreurs:
+
+            st.write(
+                f"Tu as {len(erreurs)} question(s) à revoir."
+            )
+
+            for i, q, reponse in erreurs:
+
+                st.markdown(
+                    f"### Question {i + 1} — {q['matiere']}"
+                )
+
+                st.write(q["question"])
+
+                st.error(
+                    f"Ta réponse : {reponse or 'Aucune réponse'}"
+                )
+
+                st.success(
+                    f"Bonne réponse : {q['answer']}"
+                )
+
+                st.write(
+                    f"**Explication :** {q['explanation']}"
+                )
+
+                st.caption(f"Source : {q['source']}")
+
+                st.divider()
+
+        else:
+
+            st.success(
+                "Félicitations ! Tu as répondu correctement "
+                "à toutes les questions."
+            )
+
+        if st.button(
+            "🔄 Nouvel examen",
+            use_container_width=True
+        ):
+
+            st.session_state.exam = None
+            st.session_state.submitted = False
+
+            for i in range(100):
+                st.session_state.pop(f"answer_{i}", None)
+
+            st.rerun()
