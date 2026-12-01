@@ -211,80 +211,67 @@ else:
                 st.session_state.submitted = True
                 st.rerun()
 
+   
     # CORRECTION FINALE
-    else:
+    bonnes = 0
+    erreurs = []
 
-        bonnes = 0
+    for i, q in enumerate(exam):
+        reponse = st.session_state.get(f"answer_{i}")
 
-        for i, q in enumerate(exam):
-            reponse = st.session_state.get(
-                f"answer_{i}"
-            )
+        if reponse == q["answer"]:
+            bonnes += 1
+        else:
+            erreurs.append((i, q, reponse))
 
-            if reponse == q["answer"]:
-                bonnes += 1
+    total = len(exam)
+    note = (bonnes / total) * 20
 
-        total = len(exam)
-        note = (bonnes / total) * 20
+    st.subheader("📊 Résultats de ton examen")
 
-        st.subheader("📊 Résultats de ton examen")
+    st.metric("Note finale sur 20", f"{note:.2f}/20")
 
-        st.metric(
-            "Note finale sur 20",
-            f"{note:.2f}/20"
-        )
+    col1, col2 = st.columns(2)
 
+    col1.metric("Bonnes réponses", f"{bonnes}/{total}")
+    col2.metric("Erreurs", f"{len(erreurs)}/{total}")
+
+    st.divider()
+
+    st.subheader("📚 Révision des erreurs")
+
+    if erreurs:
         st.write(
-            f"Bonnes réponses : {bonnes}/{total}"
+            f"Tu as {len(erreurs)} question(s) à revoir."
         )
 
-        st.write(
-            f"Mauvaises réponses ou sans réponse : "
-            f"{total - bonnes}/{total}"
-        )
+        for i, q, reponse in erreurs:
+            with st.expander(f"Question {i + 1} : {q['matiere']}"):
+                st.write(q["question"])
 
-        st.divider()
-
-        st.subheader("📚 Corrigé complet")
-
-        for i, q in enumerate(exam):
-
-            reponse = st.session_state.get(
-                f"answer_{i}"
-            )
-
-            st.markdown(f"### Question {i + 1}")
-            st.write(q["question"])
-
-            if reponse == q["answer"]:
-                st.success("Bonne réponse !")
-            else:
                 st.error(
-                    "Mauvaise réponse."
-                    if reponse
-                    else "Question sans réponse."
+                    f"Ta réponse : {reponse or 'Aucune réponse'}"
                 )
 
-            st.write(
-                f"Ta réponse : {reponse or 'Aucune'}"
-            )
+                st.success(
+                    f"Bonne réponse : {q['answer']}"
+                )
 
-            st.write(
-                f"Bonne réponse : **{q['answer']}**"
-            )
+                st.info(
+                    f"Explication : {q['explanation']}"
+                )
 
-            st.info(
-                f"Explication : {q['explanation']}"
-            )
+                st.caption(f"Source : {q['source']}")
 
-            st.caption(f"Source : {q['source']}")
+    else:
+        st.success(
+            "Félicitations ! Tu as répondu correctement "
+            "à toutes les questions."
+        )
 
-            st.divider()
+    st.divider()
 
-        if st.button(
-            "🔄 Nouvel examen",
-            use_container_width=True
-        ):
-            st.session_state.exam = None
-            st.session_state.submitted = False
-            st.rerun()
+    if st.button("🔄 Nouvel examen", use_container_width=True):
+        st.session_state.exam = None
+        st.session_state.submitted = False
+        st.rerun()
