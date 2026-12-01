@@ -247,22 +247,20 @@ else:
         )
 
         for i, q, reponse in erreurs:
-            with st.expander(f"Question {i + 1} : {q['matiere']}"):
-                st.write(q["question"])
 
-                st.error(
-                    f"Ta réponse : {reponse or 'Aucune réponse'}"
-                )
+    st.markdown(f"### Question {i + 1} — {q['matiere']}")
 
-                st.success(
-                    f"Bonne réponse : {q['answer']}"
-                )
+    st.write(q["question"])
 
-                st.info(
-                    f"Explication : {q['explanation']}"
-                )
+    st.error(f"Ta réponse : {reponse or 'Aucune réponse'}")
 
-                st.caption(f"Source : {q['source']}")
+    st.success(f"Bonne réponse : {q['answer']}")
+
+    st.write(f"**Explication :** {q['explanation']}")
+
+    st.caption(f"Source : {q['source']}")
+
+    st.divider()
 
     else:
         st.success(
