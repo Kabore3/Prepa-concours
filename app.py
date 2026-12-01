@@ -194,11 +194,12 @@ else:
                 st.write(q["question"])
 
                 st.radio(
-                    "Choisir une réponse :",
-                    q["options"],
-                    index=None,
-                    key=f"answer_{i}"
-                )
+    "Réponses",
+    q["options"],
+    index=None,
+    key=f"answer_{i}",
+    label_visibility="collapsed"
+)
 
                 st.divider()
 
