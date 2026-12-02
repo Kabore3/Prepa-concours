@@ -124,7 +124,56 @@ if "submitted" not in st.session_state:
 
 # ACCUEIL
 if st.session_state.exam is None:
+    # IMPORTATION DES DOCUMENTS PDF
+    st.markdown("### 📚 Bibliothèque de documents")
 
+    pdf_file = st.file_uploader(
+        "Importer un cours, une annale ou un exercice (PDF)",
+        type=["pdf"]
+    )
+
+    if pdf_file is not None:
+
+        try:
+            lecteur = PdfReader(pdf_file)
+
+            texte = ""
+
+            for page in lecteur.pages:
+                contenu = page.extract_text()
+
+                if contenu:
+                    texte += contenu + "\n"
+
+            st.success(
+                f"Document chargé : {len(lecteur.pages)} page(s)"
+            )
+
+            if texte.strip():
+
+                st.write("Aperçu du texte extrait :")
+
+                st.text_area(
+                    "Contenu du document",
+                    texte[:10000],
+                    height=300
+                )
+
+                st.caption(
+                    "Le texte est extrait. "
+                    "La création automatique des QCM viendra ensuite."
+                )
+
+            else:
+
+                st.warning(
+                    "Aucun texte détecté. "
+                    "Ce PDF est peut-être constitué de pages scannées."
+                )
+
+        except Exception as erreur:
+
+            st.error(f"Erreur de lecture du PDF : {erreur}")
     st.markdown("### Bienvenue dans ton espace de préparation")
 
     st.info(
