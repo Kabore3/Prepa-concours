@@ -1,7 +1,7 @@
 
 import streamlit as st
 import random
-
+from pypdf import PdfReader
 st.set_page_config(
     page_title="PrépaConcours IA",
     page_icon="🎓",
