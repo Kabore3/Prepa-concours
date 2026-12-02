@@ -1,12 +1,39 @@
 
 import streamlit as st
 import random
-from pypdf import PdfReader
+import uuid
+from supabase import create_client
+
+# --------------------------------------------------
+# CONFIGURATION
+# --------------------------------------------------
+
 st.set_page_config(
     page_title="PrépaConcours IA",
     page_icon="🎓",
     layout="wide"
 )
+
+# --------------------------------------------------
+# CONNEXION SUPABASE
+# --------------------------------------------------
+
+try:
+    supabase = create_client(
+        st.secrets["SUPABASE_URL"],
+        st.secrets["SUPABASE_KEY"]
+    )
+    supabase_ok = True
+
+except Exception as e:
+    supabase_ok = False
+    supabase = None
+    st.error(f"Connexion Supabase impossible : {e}")
+
+
+# --------------------------------------------------
+# BANQUE DE QUESTIONS
+# --------------------------------------------------
 
 QUESTIONS = [
     {
@@ -112,8 +139,18 @@ QUESTIONS = [
     }
 ]
 
+
+# --------------------------------------------------
+# TITRE
+# --------------------------------------------------
+
 st.title("🎓 PrépaConcours IA")
 st.caption("Préparation aux concours directs du Burkina Faso")
+
+
+# --------------------------------------------------
+# ETAT DE L'APPLICATION
+# --------------------------------------------------
 
 if "exam" not in st.session_state:
     st.session_state.exam = None
@@ -122,58 +159,122 @@ if "submitted" not in st.session_state:
     st.session_state.submitted = False
 
 
-# ACCUEIL
+# --------------------------------------------------
+# ACCUEIL ET BIBLIOTHEQUE
+# --------------------------------------------------
+
 if st.session_state.exam is None:
-    # IMPORTATION DES DOCUMENTS PDF
-    st.markdown("### 📚 Bibliothèque de documents")
 
-    pdf_file = st.file_uploader(
-        "Importer un cours, une annale ou un exercice (PDF)",
-        type=["pdf"]
-    )
+    st.markdown("### 📚 Bibliothèque documentaire")
 
-    if pdf_file is not None:
+    if supabase_ok:
 
-        try:
-            lecteur = PdfReader(pdf_file)
+        fichiers = st.file_uploader(
+            "Ajouter des documents PDF",
+            type=["pdf"],
+            accept_multiple_files=True
+        )
 
-            texte = ""
+        if st.button(
+            "☁️ Enregistrer les documents",
+            use_container_width=True,
+            disabled=not fichiers
+        ):
 
-            for page in lecteur.pages:
-                contenu = page.extract_text()
+            progression = st.progress(0)
 
-                if contenu:
-                    texte += contenu + "\n"
+            total_fichiers = len(fichiers)
+            enregistres = 0
 
-            st.success(
-                f"Document chargé : {len(lecteur.pages)} page(s)"
+            for index, fichier in enumerate(fichiers):
+
+                nom_unique = (
+                    uuid.uuid4().hex + "_" + fichier.name
+                )
+
+                try:
+
+                    supabase.storage.from_(
+                        "documents-concours"
+                    ).upload(
+                        path=nom_unique,
+                        file=fichier.getvalue(),
+                        file_options={
+                            "content-type": "application/pdf"
+                        }
+                    )
+
+                    enregistres += 1
+
+                    st.success(
+                        f"✅ {fichier.name} enregistré"
+                    )
+
+                except Exception as erreur:
+
+                    st.error(
+                        f"Erreur pour {fichier.name} : {erreur}"
+                    )
+
+                progression.progress(
+                    (index + 1) / total_fichiers
+                )
+
+            st.info(
+                f"{enregistres} document(s) sur "
+                f"{total_fichiers} enregistré(s)."
             )
 
-            if texte.strip():
+        st.divider()
 
-                st.write("Aperçu du texte extrait :")
+        st.markdown("#### 📂 Mes documents enregistrés")
 
-                st.text_area(
-                    "Contenu du document",
-                    texte[:10000],
-                    height=300
-                )
+        try:
+
+            documents = supabase.storage.from_(
+                "documents-concours"
+            ).list()
+
+            documents_pdf = [
+                doc for doc in documents
+                if doc.get("name", "").lower().endswith(".pdf")
+            ]
+
+            if documents_pdf:
 
                 st.caption(
-                    "Le texte est extrait. "
-                    "La création automatique des QCM viendra ensuite."
+                    f"{len(documents_pdf)} document(s) dans la bibliothèque"
                 )
+
+                for document in documents_pdf:
+
+                    nom = document.get("name", "")
+
+                    nom_affiche = nom.split("_", 1)[-1]
+
+                    st.write(f"📄 {nom_affiche}")
 
             else:
 
-                st.warning(
-                    "Aucun texte détecté. "
-                    "Ce PDF est peut-être constitué de pages scannées."
+                st.info(
+                    "Aucun document enregistré pour le moment."
                 )
 
         except Exception as erreur:
 
-            st.error(f"Erreur de lecture du PDF : {erreur}")
+            st.error(
+                f"Impossible de charger les documents : {erreur}"
+            )
+
+    else:
+
+        st.warning(
+            "La connexion à Supabase est indisponible. "
+            "Vérifie les Secrets de Streamlit."
+        )
+
+    st.divider()
+
     st.markdown("### Bienvenue dans ton espace de préparation")
 
     st.info(
@@ -185,15 +286,25 @@ if st.session_state.exam is None:
         set(q["matiere"] for q in QUESTIONS)
     )
 
-    matiere = st.selectbox("Choisir les matières", matieres)
+    matiere = st.selectbox(
+        "Choisir les matières",
+        matieres
+    )
 
-    nombre = st.selectbox("Nombre de questions", [5, 10])
+    nombre = st.selectbox(
+        "Nombre de questions",
+        [5, 10]
+    )
 
-    if st.button("🚀 Commencer l'examen", use_container_width=True):
+    if st.button(
+        "🚀 Commencer l'examen",
+        use_container_width=True
+    ):
 
         banque = QUESTIONS.copy()
 
         if matiere != "Toutes les matières":
+
             banque = [
                 q for q in banque
                 if q["matiere"] == matiere
@@ -202,7 +313,8 @@ if st.session_state.exam is None:
         nombre_reel = min(nombre, len(banque))
 
         st.session_state.exam = random.sample(
-            banque, nombre_reel
+            banque,
+            nombre_reel
         )
 
         st.session_state.submitted = False
@@ -213,7 +325,10 @@ if st.session_state.exam is None:
         st.rerun()
 
 
+# --------------------------------------------------
 # EXAMEN
+# --------------------------------------------------
+
 else:
 
     exam = st.session_state.exam
@@ -222,7 +337,9 @@ else:
 
         st.subheader("📝 Épreuve de concours")
 
-        st.write(f"Nombre de questions : {len(exam)}")
+        st.write(
+            f"Nombre de questions : {len(exam)}"
+        )
 
         st.warning(
             "Les corrections seront affichées uniquement "
@@ -233,7 +350,10 @@ else:
 
             for i, q in enumerate(exam):
 
-                st.markdown(f"**Question {i + 1}**")
+                st.markdown(
+                    f"**Question {i + 1}**"
+                )
+
                 st.write(q["question"])
 
                 st.radio(
@@ -252,11 +372,16 @@ else:
             )
 
         if envoyer:
+
             st.session_state.submitted = True
+
             st.rerun()
 
 
+    # --------------------------------------------------
     # CORRECTION FINALE
+    # --------------------------------------------------
+
     else:
 
         bonnes = 0
@@ -264,24 +389,42 @@ else:
 
         for i, q in enumerate(exam):
 
-            reponse = st.session_state.get(f"answer_{i}")
+            reponse = st.session_state.get(
+                f"answer_{i}"
+            )
 
             if reponse == q["answer"]:
+
                 bonnes += 1
+
             else:
-                erreurs.append((i, q, reponse))
+
+                erreurs.append(
+                    (i, q, reponse)
+                )
 
         total = len(exam)
+
         note = (bonnes / total) * 20
 
         st.subheader("📊 Résultats de ton examen")
 
-        st.metric("Note finale sur 20", f"{note:.2f}/20")
+        st.metric(
+            "Note finale sur 20",
+            f"{note:.2f}/20"
+        )
 
         col1, col2 = st.columns(2)
 
-        col1.metric("Bonnes réponses", f"{bonnes}/{total}")
-        col2.metric("Erreurs", f"{len(erreurs)}/{total}")
+        col1.metric(
+            "Bonnes réponses",
+            f"{bonnes}/{total}"
+        )
+
+        col2.metric(
+            "Erreurs",
+            f"{len(erreurs)}/{total}"
+        )
 
         st.divider()
 
@@ -313,7 +456,9 @@ else:
                     f"**Explication :** {q['explanation']}"
                 )
 
-                st.caption(f"Source : {q['source']}")
+                st.caption(
+                    f"Source : {q['source']}"
+                )
 
                 st.divider()
 
