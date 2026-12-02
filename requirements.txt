@@ -5,3 +5,4 @@ beautifulsoup4
 pypdf
 pandas
 google-genai
+supabase
