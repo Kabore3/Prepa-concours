@@ -4,6 +4,7 @@ import random
 import json
 import re
 import hashlib
+import time
 
 from google import genai
 from google.genai import types
@@ -61,6 +62,7 @@ def get_supabase():
 # GENERATION DES QUESTIONS
 # --------------------------------------------------
 
+
 def generer_questions(matiere, nombre):
 
     client = get_gemini()
@@ -107,18 +109,72 @@ Retourne uniquement un JSON valide sous cette forme :
 Ne mets aucun texte avant ou après le JSON.
 """
 
-    response = client.models.generate_content(
-        model=MODEL,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            temperature=0.3,
-            max_output_tokens=16000
-        )
-    )
+    response = None
+    derniere_erreur = None
 
-    if not response.text:
-        raise ValueError("Gemini n'a retourné aucune réponse.")
+    # 3 tentatives en cas de surcharge temporaire
+    for tentative in range(3):
+
+        try:
+
+            response = client.models.generate_content(
+                model=MODEL,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    temperature=0.3,
+                    max_output_tokens=16000
+                )
+            )
+
+            break
+
+        except Exception as e:
+
+            derniere_erreur = e
+            erreur = str(e).lower()
+
+            erreur_temporaire = any(
+                terme in erreur
+                for terme in [
+                    "503",
+                    "unavailable",
+                    "high demand",
+                    "429",
+                    "resource_exhausted",
+                    "500",
+                    "502",
+                    "504",
+                    "internal server error"
+                ]
+            )
+
+            if not erreur_temporaire:
+                raise
+
+            if tentative < 2:
+
+                attente = 2 ** (tentative + 1)
+
+                st.warning(
+                    f"Gemini est temporairement surchargé. "
+                    f"Nouvelle tentative dans {attente} secondes..."
+                )
+
+                time.sleep(attente)
+
+            else:
+
+                raise RuntimeError(
+                    "Gemini reste indisponible après 3 tentatives. "
+                    "Attends quelques minutes avant de réessayer. "
+                    f"Détail : {derniere_erreur}"
+                )
+
+    if response is None or not response.text:
+        raise ValueError(
+            "Gemini n'a retourné aucune réponse."
+        )
 
     resultat = json.loads(response.text)
     questions_brutes = resultat.get("questions", [])
@@ -129,9 +185,11 @@ Ne mets aucun texte avant ou après le JSON.
 
         question = str(q.get("question", "")).strip()
         options = q.get("options", [])
+
         bonne_reponse = str(
             q.get("bonne_reponse", "")
         ).strip()
+
         explication = str(
             q.get("explication", "")
         ).strip()
@@ -172,6 +230,7 @@ Ne mets aucun texte avant ou après le JSON.
         )
 
     return questions_valides
+
 
 
 # --------------------------------------------------
