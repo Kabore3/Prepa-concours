@@ -1,8 +1,14 @@
 
 import streamlit as st
 import random
-import uuid
+import json
+import re
+import hashlib
+
+from google import genai
+from google.genai import types
 from supabase import create_client
+
 
 # --------------------------------------------------
 # CONFIGURATION
@@ -14,130 +20,217 @@ st.set_page_config(
     layout="wide"
 )
 
+MODEL = "gemini-3.8-flash"
+
+MATIERES = [
+    "Culture générale",
+    "Histoire",
+    "Géographie",
+    "Français",
+    "Mathématiques",
+    "Sciences",
+    "Institutions",
+    "Économie",
+    "Droit",
+    "Informatique"
+]
+
+NOMBRES = [5, 10, 15, 20, 30, 40, 50]
+
+
 # --------------------------------------------------
-# CONNEXION SUPABASE
+# CONNEXIONS
 # --------------------------------------------------
 
-try:
-    supabase = create_client(
+@st.cache_resource
+def get_gemini():
+    return genai.Client(
+        api_key=st.secrets["GEMINI_API_KEY"]
+    )
+
+
+@st.cache_resource
+def get_supabase():
+    return create_client(
         st.secrets["SUPABASE_URL"],
         st.secrets["SUPABASE_KEY"]
     )
-    supabase_ok = True
-
-except Exception as e:
-    supabase_ok = False
-    supabase = None
-    st.error(f"Connexion Supabase impossible : {e}")
 
 
 # --------------------------------------------------
-# BANQUE DE QUESTIONS
+# GENERATION DES QUESTIONS
 # --------------------------------------------------
 
-QUESTIONS = [
-    {
-        "matiere": "Histoire",
-        "question": "En quelle année la Haute-Volta a-t-elle accédé à l'indépendance ?",
-        "options": ["1958", "1960", "1962", "1965"],
-        "answer": "1960",
-        "explanation": "La Haute-Volta a accédé à l'indépendance le 5 août 1960.",
-        "source": "Question de démonstration"
-    },
-    {
-        "matiere": "Géographie",
-        "question": "Quel est le plus long fleuve d'Afrique ?",
-        "options": ["Le Congo", "Le Niger", "Le Nil", "Le Sénégal"],
-        "answer": "Le Nil",
-        "explanation": "Le Nil est généralement considéré comme le plus long fleuve d'Afrique.",
-        "source": "Question de démonstration"
-    },
-    {
-        "matiere": "Français",
-        "question": "Quel est le pluriel de « cheval » ?",
-        "options": ["Chevals", "Chevaux", "Chevaus", "Chevales"],
-        "answer": "Chevaux",
-        "explanation": "Le pluriel de cheval est chevaux.",
-        "source": "Question de démonstration"
-    },
-    {
-        "matiere": "Institutions",
-        "question": "Que signifie le sigle ONU ?",
-        "options": [
-            "Organisation nationale unifiée",
-            "Organisation des Nations unies",
-            "Office des nations universelles",
-            "Organisation nouvelle universelle"
-        ],
-        "answer": "Organisation des Nations unies",
-        "explanation": "ONU signifie Organisation des Nations unies.",
-        "source": "Question de démonstration"
-    },
-    {
-        "matiere": "Sciences",
-        "question": "Quelle est la formule chimique de l'eau ?",
-        "options": ["CO2", "O2", "H2O", "NaCl"],
-        "answer": "H2O",
-        "explanation": "Une molécule d'eau contient deux atomes d'hydrogène et un atome d'oxygène.",
-        "source": "Question de démonstration"
-    },
-    {
-        "matiere": "Mathématiques",
-        "question": "Combien font 15 % de 200 ?",
-        "options": ["15", "20", "30", "35"],
-        "answer": "30",
-        "explanation": "15 × 200 / 100 = 30.",
-        "source": "Question de démonstration"
-    },
-    {
-        "matiere": "Histoire",
-        "question": "En quelle année a débuté la Première Guerre mondiale ?",
-        "options": ["1912", "1914", "1916", "1918"],
-        "answer": "1914",
-        "explanation": "La Première Guerre mondiale a débuté en 1914.",
-        "source": "Question de démonstration"
-    },
-    {
-        "matiere": "Français",
-        "question": "Quelle est la nature grammaticale du mot « rapidement » ?",
-        "options": ["Adjectif", "Nom", "Adverbe", "Préposition"],
-        "answer": "Adverbe",
-        "explanation": "Rapidement est un adverbe de manière.",
-        "source": "Question de démonstration"
-    },
-    {
-        "matiere": "Géographie",
-        "question": "Quel est le plus grand océan du monde ?",
-        "options": ["Atlantique", "Indien", "Arctique", "Pacifique"],
-        "answer": "Pacifique",
-        "explanation": "L'océan Pacifique est le plus vaste océan de la planète.",
-        "source": "Question de démonstration"
-    },
-    {
-        "matiere": "Institutions",
-        "question": "Où se trouve le siège de l'Union africaine ?",
-        "options": ["Nairobi", "Addis-Abeba", "Dakar", "Abuja"],
-        "answer": "Addis-Abeba",
-        "explanation": "Le siège de l'Union africaine se trouve à Addis-Abeba, en Éthiopie.",
-        "source": "Question de démonstration"
-    },
-    {
-        "matiere": "Sciences",
-        "question": "Quelle planète est surnommée la planète rouge ?",
-        "options": ["Vénus", "Jupiter", "Mars", "Mercure"],
-        "answer": "Mars",
-        "explanation": "Mars est surnommée la planète rouge en raison de la couleur de sa surface.",
-        "source": "Question de démonstration"
-    },
-    {
-        "matiere": "Mathématiques",
-        "question": "Combien vaut 12 au carré ?",
-        "options": ["124", "132", "144", "154"],
-        "answer": "144",
-        "explanation": "12 × 12 = 144.",
-        "source": "Question de démonstration"
-    }
-]
+def generer_questions(matiere, nombre):
+
+    client = get_gemini()
+
+    prompt = f"""
+Tu es un concepteur professionnel de sujets de concours
+de la fonction publique du Burkina Faso.
+
+Génère exactement {nombre} questions de QCM en :
+{matiere}
+
+CONTEXTE :
+- Concours directs de la fonction publique du Burkina Faso.
+- Niveau adapté aux candidats aux concours administratifs.
+- Privilégie les connaissances utiles aux concours burkinabè.
+- Questions précises, sérieuses et sans ambiguïté.
+- Mélange les différents thèmes de la matière.
+- Ne répète aucune question.
+- Ne crée pas de questions fantaisistes.
+- Ne donne aucune information dont tu n'es pas raisonnablement sûr.
+
+FORMAT OBLIGATOIRE :
+Chaque question doit avoir exactement quatre propositions.
+Une seule proposition doit être correcte.
+
+Retourne uniquement un JSON valide sous cette forme :
+
+{{
+  "questions": [
+    {{
+      "question": "Texte de la question",
+      "options": [
+        "Proposition A",
+        "Proposition B",
+        "Proposition C",
+        "Proposition D"
+      ],
+      "bonne_reponse": "Proposition correcte",
+      "explication": "Explication claire de la réponse"
+    }}
+  ]
+}}
+
+Ne mets aucun texte avant ou après le JSON.
+"""
+
+    response = client.models.generate_content(
+        model=MODEL,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            temperature=0.3,
+            max_output_tokens=16000
+        )
+    )
+
+    if not response.text:
+        raise ValueError("Gemini n'a retourné aucune réponse.")
+
+    resultat = json.loads(response.text)
+    questions_brutes = resultat.get("questions", [])
+
+    questions_valides = []
+
+    for q in questions_brutes:
+
+        question = str(q.get("question", "")).strip()
+        options = q.get("options", [])
+        bonne_reponse = str(
+            q.get("bonne_reponse", "")
+        ).strip()
+        explication = str(
+            q.get("explication", "")
+        ).strip()
+
+        if not question:
+            continue
+
+        if not isinstance(options, list) or len(options) != 4:
+            continue
+
+        options = [
+            str(option).strip()
+            for option in options
+        ]
+
+        if len(set(options)) != 4:
+            continue
+
+        if bonne_reponse not in options:
+            continue
+
+        if not explication:
+            continue
+
+        questions_valides.append({
+            "matiere": matiere,
+            "question": question,
+            "options": options,
+            "bonne_reponse": bonne_reponse,
+            "explication": explication
+        })
+
+    if len(questions_valides) != nombre:
+        raise ValueError(
+            f"Gemini a produit {len(questions_valides)} "
+            f"questions valides sur {nombre} demandées. "
+            "Relance la génération."
+        )
+
+    return questions_valides
+
+
+# --------------------------------------------------
+# ENREGISTREMENT DANS SUPABASE
+# --------------------------------------------------
+
+def enregistrer_questions(questions):
+
+    db = get_supabase()
+    enregistrees = 0
+
+    for q in questions:
+
+        contenu = (
+            q["matiere"].lower()
+            + "|"
+            + q["question"].strip().lower()
+        )
+
+        empreinte = hashlib.sha256(
+            contenu.encode("utf-8")
+        ).hexdigest()
+
+        ligne = {
+            "matiere": q["matiere"],
+            "question": q["question"],
+            "options": q["options"],
+            "bonne_reponse": q["bonne_reponse"],
+            "explication": q["explication"],
+            "question_hash": empreinte
+        }
+
+        try:
+            db.table("questions").insert(ligne).execute()
+            enregistrees += 1
+
+        except Exception:
+            # Une question déjà enregistrée peut être ignorée.
+            # Les questions restent utilisables pour l'examen.
+            pass
+
+    return enregistrees
+
+
+# --------------------------------------------------
+# INITIALISATION
+# --------------------------------------------------
+
+if "exam_questions" not in st.session_state:
+    st.session_state.exam_questions = []
+
+if "exam_started" not in st.session_state:
+    st.session_state.exam_started = False
+
+if "exam_finished" not in st.session_state:
+    st.session_state.exam_finished = False
+
+if "exam_answers" not in st.session_state:
+    st.session_state.exam_answers = {}
 
 
 # --------------------------------------------------
@@ -145,339 +238,241 @@ QUESTIONS = [
 # --------------------------------------------------
 
 st.title("🎓 PrépaConcours IA")
-st.caption("Préparation aux concours directs du Burkina Faso")
+
+st.write(
+    "Prépare-toi aux concours directs du Burkina Faso "
+    "avec des examens générés par intelligence artificielle."
+)
+
+st.divider()
 
 
 # --------------------------------------------------
-# ETAT DE L'APPLICATION
+# ACCUEIL : CHOIX DE LA MATIERE ET DU NOMBRE
 # --------------------------------------------------
 
-if "exam" not in st.session_state:
-    st.session_state.exam = None
+if not st.session_state.exam_started:
 
-if "submitted" not in st.session_state:
-    st.session_state.submitted = False
-
-
-# --------------------------------------------------
-# ACCUEIL ET BIBLIOTHEQUE
-# --------------------------------------------------
-
-if st.session_state.exam is None:
-
-    st.markdown("### 📚 Bibliothèque documentaire")
-
-    if supabase_ok:
-
-        fichiers = st.file_uploader(
-            "Ajouter des documents PDF",
-            type=["pdf"],
-            accept_multiple_files=True
-        )
-
-        if st.button(
-            "☁️ Enregistrer les documents",
-            use_container_width=True,
-            disabled=not fichiers
-        ):
-
-            progression = st.progress(0)
-
-            total_fichiers = len(fichiers)
-            enregistres = 0
-
-            for index, fichier in enumerate(fichiers):
-
-                nom_unique = (
-                    uuid.uuid4().hex + "_" + fichier.name
-                )
-
-                try:
-
-                    supabase.storage.from_(
-                        "documents-concours"
-                    ).upload(
-                        path=nom_unique,
-                        file=fichier.getvalue(),
-                        file_options={
-                            "content-type": "application/pdf"
-                        }
-                    )
-
-                    enregistres += 1
-
-                    st.success(
-                        f"✅ {fichier.name} enregistré"
-                    )
-
-                except Exception as erreur:
-
-                    st.error(
-                        f"Erreur pour {fichier.name} : {erreur}"
-                    )
-
-                progression.progress(
-                    (index + 1) / total_fichiers
-                )
-
-            st.info(
-                f"{enregistres} document(s) sur "
-                f"{total_fichiers} enregistré(s)."
-            )
-
-        st.divider()
-
-        st.markdown("#### 📂 Mes documents enregistrés")
-
-        try:
-
-            documents = supabase.storage.from_(
-                "documents-concours"
-            ).list()
-
-            documents_pdf = [
-                doc for doc in documents
-                if doc.get("name", "").lower().endswith(".pdf")
-            ]
-
-            if documents_pdf:
-
-                st.caption(
-                    f"{len(documents_pdf)} document(s) dans la bibliothèque"
-                )
-
-                for document in documents_pdf:
-
-                    nom = document.get("name", "")
-
-                    nom_affiche = nom.split("_", 1)[-1]
-
-                    st.write(f"📄 {nom_affiche}")
-
-            else:
-
-                st.info(
-                    "Aucun document enregistré pour le moment."
-                )
-
-        except Exception as erreur:
-
-            st.error(
-                f"Impossible de charger les documents : {erreur}"
-            )
-
-    else:
-
-        st.warning(
-            "La connexion à Supabase est indisponible. "
-            "Vérifie les Secrets de Streamlit."
-        )
-
-    st.divider()
-
-    st.markdown("### Bienvenue dans ton espace de préparation")
-
-    st.info(
-        "Entraîne-toi avec des questions mélangées, "
-        "comme dans un véritable concours."
-    )
-
-    matieres = ["Toutes les matières"] + sorted(
-        set(q["matiere"] for q in QUESTIONS)
-    )
+    st.subheader("Créer un examen")
 
     matiere = st.selectbox(
-        "Choisir les matières",
-        matieres
+        "Choisir la matière",
+        MATIERES
     )
 
     nombre = st.selectbox(
         "Nombre de questions",
-        [5, 10]
+        NOMBRES,
+        index=1
+    )
+
+    st.caption(
+        "Les questions sont générées automatiquement. "
+        "Aucun document n'est nécessaire."
     )
 
     if st.button(
-        "🚀 Commencer l'examen",
+        "✨ Générer l'examen",
+        type="primary",
         use_container_width=True
     ):
 
-        banque = QUESTIONS.copy()
+        try:
 
-        if matiere != "Toutes les matières":
+            with st.spinner(
+                f"Gemini prépare {nombre} questions de {matiere}..."
+            ):
 
-            banque = [
-                q for q in banque
-                if q["matiere"] == matiere
-            ]
+                questions = generer_questions(
+                    matiere,
+                    nombre
+                )
 
-        nombre_reel = min(nombre, len(banque))
+                enregistrer_questions(questions)
 
-        st.session_state.exam = random.sample(
-            banque,
-            nombre_reel
-        )
+                random.shuffle(questions)
 
-        st.session_state.submitted = False
+                st.session_state.exam_questions = questions
+                st.session_state.exam_answers = {}
+                st.session_state.exam_finished = False
+                st.session_state.exam_started = True
 
-        for i in range(100):
-            st.session_state.pop(f"answer_{i}", None)
+            st.rerun()
 
-        st.rerun()
+        except Exception as e:
+
+            st.error(
+                "La génération a échoué. "
+                "Vérifie la connexion Gemini et réessaie."
+            )
+
+            st.code(str(e))
 
 
 # --------------------------------------------------
 # EXAMEN
 # --------------------------------------------------
 
-else:
+elif (
+    st.session_state.exam_started
+    and not st.session_state.exam_finished
+):
 
-    exam = st.session_state.exam
+    questions = st.session_state.exam_questions
 
-    if not st.session_state.submitted:
+    st.subheader("📝 Examen en cours")
 
-        st.subheader("📝 Épreuve de concours")
+    st.write(
+        f"**Matière :** {questions[0]['matiere']}"
+    )
 
-        st.write(
-            f"Nombre de questions : {len(exam)}"
-        )
+    st.write(
+        f"**Nombre de questions :** {len(questions)}"
+    )
 
-        st.warning(
-            "Les corrections seront affichées uniquement "
-            "après la soumission."
-        )
+    st.info(
+        "Les bonnes réponses ne seront affichées "
+        "qu'après la validation de l'examen."
+    )
 
-        with st.form("exam_form"):
+    with st.form("formulaire_examen"):
 
-            for i, q in enumerate(exam):
+        for i, q in enumerate(questions):
 
-                st.markdown(
-                    f"**Question {i + 1}**"
-                )
-
-                st.write(q["question"])
-
-                st.radio(
-                    "Réponses",
-                    q["options"],
-                    index=None,
-                    key=f"answer_{i}",
-                    label_visibility="collapsed"
-                )
-
-                st.divider()
-
-            envoyer = st.form_submit_button(
-                "📩 Soumettre ma copie",
-                use_container_width=True
+            st.markdown(
+                f"**Question {i + 1} :** {q['question']}"
             )
 
-        if envoyer:
-
-            st.session_state.submitted = True
-
-            st.rerun()
-
-
-    # --------------------------------------------------
-    # CORRECTION FINALE
-    # --------------------------------------------------
-
-    else:
-
-        bonnes = 0
-        erreurs = []
-
-        for i, q in enumerate(exam):
-
-            reponse = st.session_state.get(
-                f"answer_{i}"
+            reponse = st.radio(
+                "Choisis une réponse :",
+                q["options"],
+                index=None,
+                key=f"reponse_{i}",
+                label_visibility="collapsed"
             )
 
-            if reponse == q["answer"]:
+            st.session_state.exam_answers[i] = reponse
 
-                bonnes += 1
+            st.divider()
 
-            else:
-
-                erreurs.append(
-                    (i, q, reponse)
-                )
-
-        total = len(exam)
-
-        note = (bonnes / total) * 20
-
-        st.subheader("📊 Résultats de ton examen")
-
-        st.metric(
-            "Note finale sur 20",
-            f"{note:.2f}/20"
+        validation = st.form_submit_button(
+            "Valider mon examen",
+            type="primary",
+            use_container_width=True
         )
 
-        col1, col2 = st.columns(2)
+    if validation:
 
-        col1.metric(
-            "Bonnes réponses",
-            f"{bonnes}/{total}"
-        )
+        st.session_state.exam_finished = True
+        st.rerun()
 
-        col2.metric(
-            "Erreurs",
-            f"{len(erreurs)}/{total}"
-        )
 
-        st.divider()
+# --------------------------------------------------
+# CORRECTION ET RESULTATS
+# --------------------------------------------------
 
-        st.subheader("📚 Révision des erreurs")
+elif st.session_state.exam_finished:
 
-        if erreurs:
+    questions = st.session_state.exam_questions
 
-            st.write(
-                f"Tu as {len(erreurs)} question(s) à revoir."
-            )
+    bonnes_reponses = 0
+    erreurs = []
 
-            for i, q, reponse in erreurs:
+    for i, q in enumerate(questions):
 
-                st.markdown(
-                    f"### Question {i + 1} — {q['matiere']}"
-                )
+        reponse_utilisateur = st.session_state.exam_answers.get(i)
 
-                st.write(q["question"])
+        if reponse_utilisateur == q["bonne_reponse"]:
 
-                st.error(
-                    f"Ta réponse : {reponse or 'Aucune réponse'}"
-                )
-
-                st.success(
-                    f"Bonne réponse : {q['answer']}"
-                )
-
-                st.write(
-                    f"**Explication :** {q['explanation']}"
-                )
-
-                st.caption(
-                    f"Source : {q['source']}"
-                )
-
-                st.divider()
+            bonnes_reponses += 1
 
         else:
 
-            st.success(
-                "Félicitations ! Tu as répondu correctement "
-                "à toutes les questions."
+            erreurs.append({
+                "numero": i + 1,
+                "question": q["question"],
+                "reponse_utilisateur": reponse_utilisateur,
+                "bonne_reponse": q["bonne_reponse"],
+                "explication": q["explication"]
+            })
+
+    total = len(questions)
+
+    pourcentage = round(
+        (bonnes_reponses / total) * 100,
+        2
+    )
+
+    st.subheader("📊 Résultat de l'examen")
+
+    st.metric(
+        "Votre note",
+        f"{bonnes_reponses} / {total}"
+    )
+
+    st.progress(pourcentage / 100)
+
+    st.write(
+        f"**Taux de réussite : {pourcentage} %**"
+    )
+
+    st.write(
+        f"Bonnes réponses : {bonnes_reponses}"
+    )
+
+    st.write(
+        f"Mauvaises réponses ou questions non répondues : "
+        f"{len(erreurs)}"
+    )
+
+    st.divider()
+
+    if not erreurs:
+
+        st.success(
+            "Excellent ! Toutes les réponses sont correctes."
+        )
+
+    else:
+
+        st.subheader("❌ Questions à revoir")
+
+        for erreur in erreurs:
+
+            st.markdown(
+                f"**Question {erreur['numero']} :** "
+                f"{erreur['question']}"
             )
 
-        if st.button(
-            "🔄 Nouvel examen",
-            use_container_width=True
-        ):
+            if erreur["reponse_utilisateur"] is None:
 
-            st.session_state.exam = None
-            st.session_state.submitted = False
+                st.write("Votre réponse : Non répondu")
 
-            for i in range(100):
-                st.session_state.pop(f"answer_{i}", None)
+            else:
 
-            st.rerun()
+                st.write(
+                    f"Votre réponse : {erreur['reponse_utilisateur']}"
+                )
+
+            st.success(
+                f"Bonne réponse : {erreur['bonne_reponse']}"
+            )
+
+            st.info(
+                f"Explication : {erreur['explication']}"
+            )
+
+            st.divider()
+
+    if st.button(
+        "Créer un nouvel examen",
+        type="primary",
+        use_container_width=True
+    ):
+
+        st.session_state.exam_questions = []
+        st.session_state.exam_answers = {}
+        st.session_state.exam_started = False
+        st.session_state.exam_finished = False
+
+        st.rerun()
