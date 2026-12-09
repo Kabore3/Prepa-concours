@@ -214,28 +214,67 @@ def obtenir_questions_existantes(matiere):
     return [x.get("question", "") for x in (resultat.data or [])]
 
 
+def normaliser_comparaison(texte):
+    """Normalise un texte pour comparer les extraits malgré la ponctuation et les espaces."""
+    texte = str(texte or "").lower()
+    texte = re.sub(r"[^a-z0-9àâäçéèêëìîïôöùûüÿñæœ]+", "", texte)
+    return texte
+
+
 def valider_questions_ia(resultat, matiere, document, type_document):
     valides = []
+    rejets = {}
+
+    def rejeter(raison):
+        rejets[raison] = rejets.get(raison, 0) + 1
+
+    texte_document = normaliser_comparaison(document.get("texte_extrait", ""))
+
     for q in resultat.get("questions", []):
+        if not isinstance(q, dict):
+            rejeter("Réponse mal structurée")
+            continue
+
         question = str(q.get("question", "")).strip()
-        options = q.get("options", [])
+        options_brutes = q.get("options", [])
         bonne = str(q.get("bonne_reponse", "")).strip()
         explication = str(q.get("explication", "")).strip()
         extrait = str(q.get("source_excerpt", "")).strip()
 
-        if not question or not isinstance(options, list) or len(options) != 4:
+        if not question:
+            rejeter("Question vide")
             continue
-        options = [str(x).strip() for x in options]
-        if any(not x for x in options) or len(set(options)) != 4:
-            continue
-        if bonne not in options or not explication or not extrait:
-            continue
-        if normaliser_texte(extrait) not in normaliser_texte(document["texte_extrait"]):
+        if not isinstance(options_brutes, list) or not 2 <= len(options_brutes) <= 5:
+            rejeter("Nombre de choix différent de 2 à 5")
             continue
 
-        # Pas de système de vérification : toute question conforme est utilisable.
-        statut = "confirmee"
+        options = [str(x).strip() for x in options_brutes]
+        options_normalisees = [normaliser_texte(x) for x in options]
+        if any(not x for x in options) or len(set(options_normalisees)) != len(options):
+            rejeter("Choix vides ou répétés")
+            continue
 
+        # La réponse peut différer uniquement par la ponctuation ou les espaces.
+        bonne_normalisee = normaliser_texte(bonne)
+        correspondances = [i for i, option in enumerate(options_normalisees)
+                           if option == bonne_normalisee]
+        if not correspondances:
+            rejeter("Bonne réponse absente des choix")
+            continue
+        bonne = options[correspondances[0]]
+
+        if not explication:
+            rejeter("Explication absente")
+            continue
+        if len(normaliser_comparaison(extrait)) < 12:
+            rejeter("Extrait source trop court ou absent")
+            continue
+        extrait_normalise = normaliser_comparaison(extrait)
+        if extrait_normalise not in texte_document:
+            rejeter("Extrait source introuvable dans le texte du PDF")
+            continue
+
+        # Toutes les questions conformes sont directement utilisables en examen.
         valides.append({
             "matiere": matiere,
             "question": question,
@@ -246,9 +285,10 @@ def valider_questions_ia(resultat, matiere, document, type_document):
             "source_path": document["storage_path"],
             "source_excerpt": extrait,
             "source_type": type_document,
-            "statut_reponse": statut
+            "statut_reponse": "confirmee"
         })
-    return valides
+
+    return valides, rejets
 
 
 def traiter_document(matiere, chemin, nombre_cible):
@@ -274,13 +314,13 @@ def traiter_document(matiere, chemin, nombre_cible):
             except Exception:
                 pass
 
-    questions_existantes = obtenir_questions_existantes(matiere)
     nb_enregistrees = 0
     nb_doublons = 0
     nb_confirmations_mises_a_jour = 0
     nb_valides = 0
     nb_lots = 0
     erreurs_lots = []
+    rejets_totaux = {}
 
     if type_document == "annale":
         # Extraction séquentielle : questions 1 à 5, puis 6 à 10, etc.
@@ -324,16 +364,17 @@ Objectif : {objectif}
 RÈGLES OBLIGATOIRES :
 - Travaille uniquement à partir du document principal ci-dessous.
 - Pour une ANNALE, extrais les QCM existants sans en inventer ni changer leur sens.
-  Conserve les quatre propositions du sujet lorsqu'elles sont présentes.
+  Conserve exactement les propositions réellement présentes dans le sujet.
 - Pour un COURS, crée des questions nouvelles, fidèles au cours, sans répétition.
-- Chaque question doit avoir exactement quatre propositions distinctes.
-- bonne_reponse doit être exactement l'une des quatre propositions.
+- Une question peut avoir de 2 à 5 propositions selon le document.
+- Ne crée jamais de proposition absente du document pour compléter artificiellement.
+- bonne_reponse doit correspondre à l'une des propositions.
 - Propose la réponse qui te paraît correcte à partir du sujet et des documents fournis.
 - Ne bloque pas une question parce qu'aucun corrigé n'est disponible.
-- Si le sujet ne contient pas les quatre choix, ne complète pas en inventant : ignore la question.
-- source_excerpt doit être une courte citation exacte du document principal.
+- Si le sujet contient moins de deux propositions lisibles, ignore la question.
+- source_excerpt doit être une citation fidèle et suffisamment longue du document principal.
 - N'invente aucune question pour atteindre artificiellement le nombre demandé.
-- Évite les questions déjà présentes dans la banque : {json.dumps(questions_existantes[-100:], ensure_ascii=False)}
+- Extrais aussi les questions qui existent peut-être déjà dans la banque. Les doublons seront éliminés automatiquement à l'enregistrement.
 
 DOCUMENT PRINCIPAL ({document['titre']}) :
 {document['texte_extrait']}
@@ -346,7 +387,7 @@ Retourne uniquement ce JSON :
   "questions": [
     {{
       "question": "texte exact ou reformulé très légèrement",
-      "options": ["A", "B", "C", "D"],
+      "options": ["proposition 1", "proposition 2"],
       "bonne_reponse": "texte exact d'une proposition",
       "explication": "explication courte",
       "source_excerpt": "citation exacte du document principal",
@@ -358,13 +399,16 @@ Retourne uniquement ce JSON :
         statut_ui.info(f"Traitement du lot {index}/{max_lots}…")
         try:
             resultat = appeler_gemini(prompt)
-            lot = valider_questions_ia(resultat, matiere, document, type_document)
+            lot, rejets_lot = valider_questions_ia(
+                resultat, matiere, document, type_document
+            )
+            for raison, nombre in rejets_lot.items():
+                rejets_totaux[raison] = rejets_totaux.get(raison, 0) + nombre
             nb_valides += len(lot)
             nouvelles, doublons, confirmations = enregistrer_questions(lot)
             nb_enregistrees += nouvelles
             nb_doublons += doublons
             nb_confirmations_mises_a_jour += confirmations
-            questions_existantes.extend([q["question"] for q in lot])
             nb_lots += 1
         except Exception as e:
             erreurs_lots.append(f"Lot {index} : {e}")
@@ -380,6 +424,7 @@ Retourne uniquement ce JSON :
         "confirmations_mises_a_jour": nb_confirmations_mises_a_jour,
         "lots": nb_lots,
         "erreurs": erreurs_lots,
+        "rejets": rejets_totaux,
         "document": document["titre"],
         "type": type_document
     }
@@ -655,8 +700,10 @@ with st.sidebar:
                 )
                 if doc_selectionne["type_document"] == "annale":
                     st.caption(
-                        "Indique le nombre de QCM présents dans le sujet. "
-                        "L'application extrait les QCM par groupes de 5 et les ajoute à la banque."
+                        "Indique le nombre TOTAL de QCM numérotés dans le sujet "
+                        "(par exemple 20 si le sujet va de la question 1 à 20). "
+                        "L'application extrait ces numéros par groupes de 5. Les questions déjà "
+                        "enregistrées sont automatiquement ignorées comme doublons."
                     )
                 else:
                     st.caption(
@@ -689,6 +736,10 @@ with st.sidebar:
                                 "Le nombre cible n'a pas été atteint. Certaines questions peuvent être absentes, "
                                 "illisibles ou non conformes. Consulte le bilan avant de relancer le traitement."
                             )
+                        if bilan.get("rejets"):
+                            with st.expander("Détail des questions écartées"):
+                                for raison, total_rejets in bilan["rejets"].items():
+                                    st.write(f"- {raison} : **{total_rejets}**")
                         if bilan["erreurs"]:
                             for erreur in bilan["erreurs"]:
                                 st.error(erreur)
