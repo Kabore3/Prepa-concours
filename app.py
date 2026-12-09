@@ -180,146 +180,217 @@ def diagnostiquer_document(chemin):
 # GENERATION DE QUESTIONS
 # ==================================================
 
-def generer_lot_depuis_documents(matiere):
-    documents_classes = obtenir_documents_classes(matiere)
-    if not documents_classes:
+def charger_document_classe(chemin):
+    db = get_db()
+    resultat = (
+        db.table("documents")
+        .select("*")
+        .eq("storage_path", chemin)
+        .limit(1)
+        .execute()
+    )
+    if not resultat.data:
+        raise ValueError("Document introuvable dans le classement.")
+    doc = resultat.data[0]
+    info = extraire_pdf(chemin)
+    if len(info["texte"].strip()) < 100:
         raise ValueError(
-            f"Aucun document n'est encore classé dans la matière "
-            f"{matiere}. Classe d'abord un PDF dans l'administration."
+            "Le PDF contient trop peu de texte exploitable. "
+            "Il s'agit peut-être d'un scan : l'OCR n'est pas encore intégré."
         )
+    doc["texte_extrait"] = info["texte"]
+    doc["pages_extraites"] = info["pages"]
+    return doc
 
-    documents = []
-    erreurs = []
-    for doc in documents_classes:
-        chemin = doc["storage_path"]
-        try:
-            info = extraire_pdf(chemin)
-            if len(info["texte"].strip()) < 100:
-                erreurs.append(
-                    f"{chemin} : texte insuffisant (scan possible)."
-                )
-                continue
-            documents.append({
-                "nom": doc["titre"],
-                "chemin": chemin,
-                "type": doc["type_document"],
-                "texte": info["texte"]
-            })
-        except Exception as e:
-            erreurs.append(f"{chemin} : {e}")
 
-    sources_utilisables = [
-        d for d in documents if d["type"] in ("cours", "annale")
-    ]
-    if not sources_utilisables:
-        detail = " ".join(erreurs)
-        raise ValueError(
-            "Aucun cours ou annale exploitable pour cette matière. "
-            "Un corrigé seul ne suffit pas à créer des questions. " + detail
-        )
+def obtenir_questions_existantes(matiere):
+    resultat = (
+        get_db().table("questions")
+        .select("question")
+        .eq("matiere", matiere)
+        .limit(1000)
+        .execute()
+    )
+    return [x.get("question", "") for x in (resultat.data or [])]
 
-    contexte = ""
-    documents_par_nom = {}
-    for doc in documents:
-        documents_par_nom[doc["nom"]] = doc
-        contexte += (
-            f"\n\n===== DOCUMENT : {doc['nom']} "
-            f"(TYPE : {doc['type']}) =====\n{doc['texte']}\n"
-        )
 
-    prompt = f"""
-Tu es un spécialiste de la préparation aux concours directs
-de la fonction publique du Burkina Faso.
-
-MATIÈRE : {matiere}
-OBJECTIF : produire jusqu'à {TAILLE_LOT} QCM nouveaux ou extraits
-des documents fournis. Si les sources ne permettent pas d'en produire
-au moins un correctement, renvoie une liste vide.
-
-RÈGLES :
-- Utilise uniquement les documents fournis.
-- Les documents de type cours servent à créer des questions fidèles
-  au contenu du cours.
-- Les annales servent à extraire les questions existantes ou à les
-  reformuler légèrement en QCM sans changer leur sens.
-- Les corrigés servent à confirmer les réponses des annales.
-- Un corrigé seul ne doit pas être utilisé pour inventer une question.
-- Chaque QCM a exactement quatre propositions distinctes.
-- Une seule bonne réponse.
-- bonne_reponse doit être le texte exact d'une des propositions.
-- L'explication doit être courte et fidèle aux sources.
-- source_document doit être le nom exact d'un document fourni.
-- source_excerpt doit être une citation exacte, présente dans le texte.
-- N'invente jamais de citation ni de fait.
-- Évite les doublons et les questions trop vagues.
-- Si un corrigé ne confirme pas la réponse, indique
-  "a_verifier" dans statut_validation.
-- Si la réponse est directement confirmée par le cours ou corrigé,
-  indique "a_verifier" également : toutes les questions doivent
-  rester vérifiables par un administrateur avant publication.
-
-DOCUMENTS :
-{contexte}
-
-FORMAT JSON STRICT :
-{{
-  "questions": [
-    {{
-      "question": "Question",
-      "options": ["A", "B", "C", "D"],
-      "bonne_reponse": "Texte exact de la bonne proposition",
-      "explication": "Explication",
-      "source_document": "Nom exact du document",
-      "source_excerpt": "Citation exacte",
-      "statut_validation": "a_verifier"
-    }}
-  ]
-}}
-Retourne uniquement du JSON valide.
-"""
-    resultat = appeler_gemini(prompt)
-    questions_valides = []
-
+def valider_questions_ia(resultat, matiere, document, type_document):
+    valides = []
     for q in resultat.get("questions", []):
         question = str(q.get("question", "")).strip()
         options = q.get("options", [])
         bonne = str(q.get("bonne_reponse", "")).strip()
         explication = str(q.get("explication", "")).strip()
-        source = str(q.get("source_document", "")).strip()
         extrait = str(q.get("source_excerpt", "")).strip()
 
         if not question or not isinstance(options, list) or len(options) != 4:
             continue
         options = [str(x).strip() for x in options]
-        if len(set(options)) != 4 or bonne not in options:
+        if any(not x for x in options) or len(set(options)) != 4:
             continue
-        if not explication or source not in documents_par_nom or not extrait:
+        if bonne not in options or not explication or not extrait:
             continue
-
-        texte_source = normaliser_texte(documents_par_nom[source]["texte"])
-        if normaliser_texte(extrait) not in texte_source:
+        if normaliser_texte(extrait) not in normaliser_texte(document["texte_extrait"]):
             continue
 
-        doc = documents_par_nom[source]
-        questions_valides.append({
+        statut = str(q.get("statut_reponse", "a_verifier")).lower().strip()
+        if statut not in ("confirmee", "a_verifier"):
+            statut = "a_verifier"
+        # Une annale sans preuve explicite dans un corrigé reste à vérifier.
+        if type_document == "annale" and not q.get("reponse_confirmee_par_corrige", False):
+            statut = "a_verifier"
+        if type_document == "cours":
+            statut = "confirmee"
+
+        valides.append({
             "matiere": matiere,
             "question": question,
             "options": options,
             "bonne_reponse": bonne,
             "explication": explication,
-            "source_document": source,
-            "source_path": doc["chemin"],
+            "source_document": document["titre"],
+            "source_path": document["storage_path"],
             "source_excerpt": extrait,
-            "source_type": doc["type"]
+            "source_type": type_document,
+            "statut_reponse": statut
         })
+    return valides
 
-    if not questions_valides:
+
+def traiter_document(matiere, chemin, nombre_cible):
+    """Traite un document par lots de 5 et enregistre chaque lot."""
+    document = charger_document_classe(chemin)
+    type_document = document["type_document"]
+    if type_document == "corrige":
         raise ValueError(
-            "Gemini n'a produit aucune question avec une citation "
-            "vérifiable. Vérifie le contenu des PDF et leur classement."
+            "Un corrigé ne crée pas de questions seul. Il doit être associé "
+            "à une annale ; cette association sera traitée séparément."
         )
 
-    return questions_valides[:TAILLE_LOT], len(documents), erreurs
+    # Les corrigés de la même matière sont transmis comme références de réponses.
+    corriges = obtenir_documents_classes(matiere)
+    contexte_corriges = ""
+    for corrige in corriges:
+        if corrige.get("type_document") == "corrige":
+            try:
+                texte_corrige = extraire_pdf(corrige["storage_path"])["texte"]
+                contexte_corriges += (
+                    f"\n\n--- CORRIGÉ : {corrige['titre']} ---\n{texte_corrige}"
+                )
+            except Exception:
+                pass
+
+    questions_existantes = obtenir_questions_existantes(matiere)
+    nb_enregistrees = 0
+    nb_doublons = 0
+    nb_confirmations_mises_a_jour = 0
+    nb_valides = 0
+    nb_lots = 0
+    erreurs_lots = []
+
+    if type_document == "annale":
+        # Extraction séquentielle : questions 1 à 5, puis 6 à 10, etc.
+        plages = [(debut, min(debut + TAILLE_LOT - 1, nombre_cible))
+                  for debut in range(1, nombre_cible + 1, TAILLE_LOT)]
+        max_lots = len(plages)
+    else:
+        # Pour un cours, quelques lots supplémentaires permettent de compenser les doublons.
+        plages = [None] * ((nombre_cible + TAILLE_LOT - 1) // TAILLE_LOT)
+        max_lots = len(plages) + 3
+
+    barre = st.progress(0)
+    statut_ui = st.empty()
+    for index in range(1, max_lots + 1):
+        if type_document == "annale":
+            plage = plages[index - 1]
+            reste = nombre_cible - nb_valides
+        else:
+            plage = None
+            reste = nombre_cible - nb_enregistrees
+        quantite = min(TAILLE_LOT, reste)
+        if quantite <= 0:
+            break
+
+        if type_document == "annale":
+            debut, fin = plage
+            objectif = (
+                f"Extrais les questions numérotées {debut} à {fin} inclusivement. "
+                f"Ne remplace pas une question manquante par une autre."
+            )
+        else:
+            debut, fin = None, None
+            objectif = f"Crée exactement jusqu'à {quantite} QCM nouveaux à partir du cours."
+
+        prompt = f"""
+Tu es un spécialiste des concours directs du Burkina Faso.
+Matière : {matiere}
+Type du document principal : {type_document}
+Objectif : {objectif}
+
+RÈGLES OBLIGATOIRES :
+- Travaille uniquement à partir du document principal ci-dessous.
+- Pour une ANNALE, extrais les QCM existants sans en inventer ni changer leur sens.
+  Conserve les quatre propositions du sujet lorsqu'elles sont présentes.
+- Pour un COURS, crée des questions nouvelles, fidèles au cours, sans répétition.
+- Chaque question doit avoir exactement quatre propositions distinctes.
+- bonne_reponse doit être exactement l'une des quatre propositions.
+- Une réponse est "confirmee" uniquement si le corrigé fourni donne clairement
+  cette réponse pour cette question. Dans tous les autres cas, statut_reponse="a_verifier".
+- Ne prétends jamais qu'une réponse est confirmée si le corrigé ne la confirme pas.
+- Si le sujet ne contient pas les quatre choix, ne complète pas en inventant : ignore la question.
+- source_excerpt doit être une courte citation exacte du document principal.
+- N'invente aucune question pour atteindre artificiellement le nombre demandé.
+- Évite les questions déjà présentes dans la banque : {json.dumps(questions_existantes[-100:], ensure_ascii=False)}
+
+DOCUMENT PRINCIPAL ({document['titre']}) :
+{document['texte_extrait']}
+
+CORRIGÉS DISPONIBLES (à utiliser seulement pour confirmer les réponses) :
+{contexte_corriges if contexte_corriges else "Aucun corrigé classé pour cette matière."}
+
+Retourne uniquement ce JSON :
+{{
+  "questions": [
+    {{
+      "question": "texte exact ou reformulé très légèrement",
+      "options": ["A", "B", "C", "D"],
+      "bonne_reponse": "texte exact d'une proposition",
+      "explication": "explication courte",
+      "source_excerpt": "citation exacte du document principal",
+      "statut_reponse": "confirmee ou a_verifier",
+      "reponse_confirmee_par_corrige": true
+    }}
+  ]
+}}
+"""
+        statut_ui.info(f"Traitement du lot {index}/{max_lots}…")
+        try:
+            resultat = appeler_gemini(prompt)
+            lot = valider_questions_ia(resultat, matiere, document, type_document)
+            nb_valides += len(lot)
+            nouvelles, doublons, confirmations = enregistrer_questions(lot)
+            nb_enregistrees += nouvelles
+            nb_doublons += doublons
+            nb_confirmations_mises_a_jour += confirmations
+            questions_existantes.extend([q["question"] for q in lot])
+            nb_lots += 1
+        except Exception as e:
+            erreurs_lots.append(f"Lot {index} : {e}")
+        barre.progress(min(index / max(1, max_lots), 1.0))
+
+    statut_ui.empty()
+    barre.empty()
+    return {
+        "cible": nombre_cible,
+        "valides": nb_valides,
+        "enregistrees": nb_enregistrees,
+        "doublons": nb_doublons,
+        "confirmations_mises_a_jour": nb_confirmations_mises_a_jour,
+        "lots": nb_lots,
+        "erreurs": erreurs_lots,
+        "document": document["titre"],
+        "type": type_document
+    }
 
 
 def enregistrer_questions(questions):
@@ -340,7 +411,8 @@ def enregistrer_questions(questions):
             "source_document": q["source_document"],
             "source_path": q["source_path"],
             "source_excerpt": q["source_excerpt"],
-            "source_type": q["source_type"]
+            "source_type": q["source_type"],
+            "statut_reponse": q.get("statut_reponse", "a_verifier")
         }
         try:
             db.table("questions").insert(ligne).execute()
@@ -348,9 +420,19 @@ def enregistrer_questions(questions):
         except Exception as e:
             if "duplicate" in str(e).lower() or "23505" in str(e):
                 doublons += 1
+                # Si un corrigé fiable est apparu depuis la première extraction,
+                # on met à jour la réponse de la question déjà enregistrée.
+                if q.get("statut_reponse") == "confirmee":
+                    db.table("questions").update({
+                        "options": q["options"],
+                        "bonne_reponse": q["bonne_reponse"],
+                        "explication": q["explication"],
+                        "statut_reponse": "confirmee"
+                    }).eq("question_hash", empreinte).execute()
+                    confirmations_mises_a_jour += 1
             else:
                 raise
-    return enregistrees, doublons
+    return enregistrees, doublons, confirmations_mises_a_jour
 
 
 def recuperer_questions(matiere, nombre):
@@ -359,6 +441,7 @@ def recuperer_questions(matiere, nombre):
         db.table("questions")
         .select("*")
         .eq("matiere", matiere)
+        .eq("statut_reponse", "confirmee")
         .limit(1000)
         .execute()
     )
@@ -564,45 +647,90 @@ with st.sidebar:
             "Matière à enrichir", MATIERES, key="mat_gen"
         )
         docs_gen = obtenir_documents_classes(mat_gen)
-        st.caption(
-            f"{len(docs_gen)} document(s) classé(s) pour cette matière. "
-            f"Un lot contient jusqu'à {TAILLE_LOT} questions."
-        )
-        if st.button(
-            "Générer jusqu'à 5 questions",
-            use_container_width=True
-        ):
-            try:
-                with st.spinner(
-                    "Lecture des documents et génération des questions..."
-                ):
-                    questions, nb_docs, erreurs_pdf = (
-                        generer_lot_depuis_documents(mat_gen)
-                    )
-                    nb_nouvelles, nb_doublons = enregistrer_questions(questions)
-                st.success(
-                    f"{nb_nouvelles} nouvelle(s) question(s) enregistrée(s)."
-                )
+        if docs_gen:
+            labels_docs = {
+                d["storage_path"]: f"{d['titre']} — {d['type_document']}"
+                for d in docs_gen
+            }
+            chemin_gen = st.selectbox(
+                "Document à traiter", list(labels_docs.keys()),
+                format_func=lambda x: labels_docs[x], key="doc_gen"
+            )
+            doc_selectionne = next(
+                d for d in docs_gen if d["storage_path"] == chemin_gen
+            )
+            if doc_selectionne["type_document"] == "corrige":
                 st.info(
-                    f"{len(questions)} question(s) générée(s), "
-                    f"{nb_doublons} doublon(s) ignoré(s), "
-                    f"{nb_docs} document(s) lu(s)."
+                    "Ce document est un corrigé. Il ne doit pas créer de nouvelles questions. "
+                    "Il servira à confirmer les réponses des annales."
                 )
-                st.warning(
-                    "Les questions générées doivent être contrôlées "
-                    "par l'administrateur avant d'être considérées comme fiables."
+            else:
+                nombre_cible = st.number_input(
+                    "Nombre de questions à traiter dans ce document",
+                    min_value=1, max_value=200, value=16 if doc_selectionne["type_document"] == "annale" else 20,
+                    step=1, key=f"cible_{chemin_gen}"
                 )
-                for erreur in erreurs_pdf:
-                    st.warning(erreur)
-            except Exception as e:
-                st.error(str(e))
+                if doc_selectionne["type_document"] == "annale":
+                    st.caption(
+                        "Indique le nombre de QCM présents dans le sujet. "
+                        "L'application les extrait par groupes de 5. Les réponses sans corrigé seront marquées « À vérifier »."
+                    )
+                else:
+                    st.caption(
+                        "Indique le nombre de nouvelles questions à créer à partir de ce cours. "
+                        "Gemini travaille par groupes de 5."
+                    )
+                if st.button(
+                    "Lancer le traitement du document",
+                    use_container_width=True
+                ):
+                    try:
+                        with st.spinner("Traitement progressif du document…"):
+                            bilan = traiter_document(
+                                mat_gen, chemin_gen, int(nombre_cible)
+                            )
+                        st.success(
+                            f"Traitement terminé : {bilan['enregistrees']} nouvelle(s) question(s) enregistrée(s)."
+                        )
+                        st.write(
+                            f"**Document :** {bilan['document']}\n"
+                            f"**Cible :** {bilan['cible']}  |  **Questions valides reçues :** {bilan['valides']}\n"
+                            f"**Enregistrées :** {bilan['enregistrees']}  |  **Doublons ignorés :** {bilan['doublons']}\n"
+                            f"**Réponses confirmées après corrigé :** {bilan['confirmations_mises_a_jour']}\n"
+                            f"**Lots traités :** {bilan['lots']}"
+                        )
+                        if (
+                            (bilan["type"] == "annale" and bilan["valides"] < bilan["cible"])
+                            or (bilan["type"] == "cours" and bilan["enregistrees"] < bilan["cible"])
+                        ):
+                            st.warning(
+                                "Le nombre cible n'a pas été atteint. Certaines questions peuvent être absentes, "
+                                "illisibles ou non conformes. Consulte le bilan avant de relancer le traitement."
+                            )
+                        if bilan["erreurs"]:
+                            for erreur in bilan["erreurs"]:
+                                st.error(erreur)
+                        st.info(
+                            "Les questions issues d'un cours sont confirmées par la source. "
+                            "Les réponses d'annales sans confirmation explicite dans un corrigé restent « À vérifier » "
+                            "et ne sont pas proposées aux candidats dans les examens."
+                        )
+                    except Exception as e:
+                        st.error(str(e))
+        else:
+            st.info("Aucun document classé dans cette matière.")
 
         st.divider()
         st.subheader("4. État de la banque")
         try:
             stats = compter_questions()
             for nom_matiere, total in stats.items():
-                st.write(f"{nom_matiere} : **{total}** question(s)")
+                st.write(f"{nom_matiere} : **{total}** question(s) au total")
+            resultat_statuts = get_db().table("questions").select("statut_reponse").limit(5000).execute()
+            lignes_statuts = resultat_statuts.data or []
+            confirmees = sum(1 for x in lignes_statuts if x.get("statut_reponse") == "confirmee")
+            a_verifier = sum(1 for x in lignes_statuts if x.get("statut_reponse") == "a_verifier")
+            st.caption(f"Réponses confirmées : {confirmees} | À vérifier : {a_verifier}")
         except Exception as e:
             st.caption(f"Statistiques indisponibles : {e}")
 
@@ -692,7 +820,8 @@ elif st.session_state.exam_finished:
                 "reponse": reponse,
                 "bonne": q["bonne_reponse"],
                 "explication": q["explication"],
-                "source": q.get("source_document", "")
+                "source": q.get("source_document", ""),
+                "statut_reponse": q.get("statut_reponse", "a_verifier")
             })
 
     total = len(questions)
@@ -705,6 +834,12 @@ elif st.session_state.exam_finished:
     st.write(f"Bonnes réponses : {bonnes}")
     st.write(f"Mauvaises réponses ou questions non répondues : {len(erreurs)}")
 
+    nb_a_verifier = sum(1 for q in questions if q.get("statut_reponse") == "a_verifier")
+    if nb_a_verifier:
+        st.warning(
+            f"Attention : {nb_a_verifier} question(s) de cet examen ont une réponse à vérifier. "
+            "Elles ne sont normalement pas sélectionnées pour les examens."
+        )
     if not erreurs:
         st.success("Excellent ! Toutes les réponses sont correctes.")
     else:
@@ -718,6 +853,8 @@ elif st.session_state.exam_finished:
                 + (erreur["reponse"] if erreur["reponse"] else "Non répondu")
             )
             st.success(f"Bonne réponse : {erreur['bonne']}")
+            if erreur.get("statut_reponse") == "a_verifier":
+                st.warning("Réponse à vérifier : elle n'est pas confirmée par un corrigé.")
             st.info(f"Explication : {erreur['explication']}")
             if erreur["source"]:
                 st.caption(f"Document source : {erreur['source']}")
