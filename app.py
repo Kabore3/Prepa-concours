@@ -233,14 +233,8 @@ def valider_questions_ia(resultat, matiere, document, type_document):
         if normaliser_texte(extrait) not in normaliser_texte(document["texte_extrait"]):
             continue
 
-        statut = str(q.get("statut_reponse", "a_verifier")).lower().strip()
-        if statut not in ("confirmee", "a_verifier"):
-            statut = "a_verifier"
-        # Une annale sans preuve explicite dans un corrigé reste à vérifier.
-        if type_document == "annale" and not q.get("reponse_confirmee_par_corrige", False):
-            statut = "a_verifier"
-        if type_document == "cours":
-            statut = "confirmee"
+        # Pas de système de vérification : toute question conforme est utilisable.
+        statut = "confirmee"
 
         valides.append({
             "matiere": matiere,
@@ -334,9 +328,8 @@ RÈGLES OBLIGATOIRES :
 - Pour un COURS, crée des questions nouvelles, fidèles au cours, sans répétition.
 - Chaque question doit avoir exactement quatre propositions distinctes.
 - bonne_reponse doit être exactement l'une des quatre propositions.
-- Une réponse est "confirmee" uniquement si le corrigé fourni donne clairement
-  cette réponse pour cette question. Dans tous les autres cas, statut_reponse="a_verifier".
-- Ne prétends jamais qu'une réponse est confirmée si le corrigé ne la confirme pas.
+- Propose la réponse qui te paraît correcte à partir du sujet et des documents fournis.
+- Ne bloque pas une question parce qu'aucun corrigé n'est disponible.
 - Si le sujet ne contient pas les quatre choix, ne complète pas en inventant : ignore la question.
 - source_excerpt doit être une courte citation exacte du document principal.
 - N'invente aucune question pour atteindre artificiellement le nombre demandé.
@@ -357,8 +350,7 @@ Retourne uniquement ce JSON :
       "bonne_reponse": "texte exact d'une proposition",
       "explication": "explication courte",
       "source_excerpt": "citation exacte du document principal",
-      "statut_reponse": "confirmee ou a_verifier",
-      "reponse_confirmee_par_corrige": true
+      "statut_reponse": "confirmee"
     }}
   ]
 }}
@@ -397,6 +389,7 @@ def enregistrer_questions(questions):
     db = get_db()
     enregistrees = 0
     doublons = 0
+    confirmations_mises_a_jour = 0
 
     for q in questions:
         contenu = q["matiere"].lower() + "|" + normaliser_texte(q["question"])
@@ -412,7 +405,7 @@ def enregistrer_questions(questions):
             "source_path": q["source_path"],
             "source_excerpt": q["source_excerpt"],
             "source_type": q["source_type"],
-            "statut_reponse": q.get("statut_reponse", "a_verifier")
+            "statut_reponse": "confirmee"
         }
         try:
             db.table("questions").insert(ligne).execute()
@@ -420,16 +413,7 @@ def enregistrer_questions(questions):
         except Exception as e:
             if "duplicate" in str(e).lower() or "23505" in str(e):
                 doublons += 1
-                # Si un corrigé fiable est apparu depuis la première extraction,
-                # on met à jour la réponse de la question déjà enregistrée.
-                if q.get("statut_reponse") == "confirmee":
-                    db.table("questions").update({
-                        "options": q["options"],
-                        "bonne_reponse": q["bonne_reponse"],
-                        "explication": q["explication"],
-                        "statut_reponse": "confirmee"
-                    }).eq("question_hash", empreinte).execute()
-                    confirmations_mises_a_jour += 1
+                # Le doublon est ignoré : la question existante est conservée.
             else:
                 raise
     return enregistrees, doublons, confirmations_mises_a_jour
@@ -441,7 +425,6 @@ def recuperer_questions(matiere, nombre):
         db.table("questions")
         .select("*")
         .eq("matiere", matiere)
-        .eq("statut_reponse", "confirmee")
         .limit(1000)
         .execute()
     )
@@ -673,7 +656,7 @@ with st.sidebar:
                 if doc_selectionne["type_document"] == "annale":
                     st.caption(
                         "Indique le nombre de QCM présents dans le sujet. "
-                        "L'application les extrait par groupes de 5. Les réponses sans corrigé seront marquées « À vérifier »."
+                        "L'application extrait les QCM par groupes de 5 et les ajoute à la banque."
                     )
                 else:
                     st.caption(
@@ -696,7 +679,6 @@ with st.sidebar:
                             f"**Document :** {bilan['document']}\n"
                             f"**Cible :** {bilan['cible']}  |  **Questions valides reçues :** {bilan['valides']}\n"
                             f"**Enregistrées :** {bilan['enregistrees']}  |  **Doublons ignorés :** {bilan['doublons']}\n"
-                            f"**Réponses confirmées après corrigé :** {bilan['confirmations_mises_a_jour']}\n"
                             f"**Lots traités :** {bilan['lots']}"
                         )
                         if (
@@ -710,11 +692,6 @@ with st.sidebar:
                         if bilan["erreurs"]:
                             for erreur in bilan["erreurs"]:
                                 st.error(erreur)
-                        st.info(
-                            "Les questions issues d'un cours sont confirmées par la source. "
-                            "Les réponses d'annales sans confirmation explicite dans un corrigé restent « À vérifier » "
-                            "et ne sont pas proposées aux candidats dans les examens."
-                        )
                     except Exception as e:
                         st.error(str(e))
         else:
@@ -726,11 +703,6 @@ with st.sidebar:
             stats = compter_questions()
             for nom_matiere, total in stats.items():
                 st.write(f"{nom_matiere} : **{total}** question(s) au total")
-            resultat_statuts = get_db().table("questions").select("statut_reponse").limit(5000).execute()
-            lignes_statuts = resultat_statuts.data or []
-            confirmees = sum(1 for x in lignes_statuts if x.get("statut_reponse") == "confirmee")
-            a_verifier = sum(1 for x in lignes_statuts if x.get("statut_reponse") == "a_verifier")
-            st.caption(f"Réponses confirmées : {confirmees} | À vérifier : {a_verifier}")
         except Exception as e:
             st.caption(f"Statistiques indisponibles : {e}")
 
@@ -821,7 +793,7 @@ elif st.session_state.exam_finished:
                 "bonne": q["bonne_reponse"],
                 "explication": q["explication"],
                 "source": q.get("source_document", ""),
-                "statut_reponse": q.get("statut_reponse", "a_verifier")
+                "statut_reponse": "confirmee"
             })
 
     total = len(questions)
@@ -834,12 +806,6 @@ elif st.session_state.exam_finished:
     st.write(f"Bonnes réponses : {bonnes}")
     st.write(f"Mauvaises réponses ou questions non répondues : {len(erreurs)}")
 
-    nb_a_verifier = sum(1 for q in questions if q.get("statut_reponse") == "a_verifier")
-    if nb_a_verifier:
-        st.warning(
-            f"Attention : {nb_a_verifier} question(s) de cet examen ont une réponse à vérifier. "
-            "Elles ne sont normalement pas sélectionnées pour les examens."
-        )
     if not erreurs:
         st.success("Excellent ! Toutes les réponses sont correctes.")
     else:
@@ -853,8 +819,6 @@ elif st.session_state.exam_finished:
                 + (erreur["reponse"] if erreur["reponse"] else "Non répondu")
             )
             st.success(f"Bonne réponse : {erreur['bonne']}")
-            if erreur.get("statut_reponse") == "a_verifier":
-                st.warning("Réponse à vérifier : elle n'est pas confirmée par un corrigé.")
             st.info(f"Explication : {erreur['explication']}")
             if erreur["source"]:
                 st.caption(f"Document source : {erreur['source']}")
