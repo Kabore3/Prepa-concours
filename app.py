@@ -640,7 +640,7 @@ def traiter_cours_fasoeducation(matiere, url, nombre_cible):
     parties_url = urlparse(url).path.rstrip("/").split("/")
     nom = parties_url[-3] if len(parties_url) >= 3 else "Cours FasoEducation"
     document = {
-        "titre": f"FasoEducation - {nom}",
+        "titre": "Titre de la leçon",
         "storage_path": url,
         "texte_extrait": info["texte"]
     }
@@ -1208,7 +1208,7 @@ elif st.session_state.exam_finished:
             st.success(f"Bonne réponse : {erreur['bonne']}")
             st.info(f"Explication : {erreur['explication']}")
             if erreur["source"]:
-                st.caption(f"Document source : {erreur['source']}")
+                st.caption(f"Leçon : {erreur['source']}")
             st.divider()
 
     if st.button(
