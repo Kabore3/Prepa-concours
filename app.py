@@ -5,6 +5,11 @@ import hashlib
 import time
 import io
 import re
+import html
+import unicodedata
+from html.parser import HTMLParser
+from urllib.request import Request, urlopen
+from urllib.parse import urljoin, urlparse
 
 from pypdf import PdfReader
 from google import genai
@@ -150,6 +155,195 @@ def obtenir_documents_classes(matiere):
         .execute()
     )
     return resultat.data or []
+
+
+# ==================================================
+# IMPORTATION DES COURS FASOEDUCATION (HTML)
+# ==================================================
+
+MOTS_PAGES_A_EXCLURE = (
+    "exercice", "exercices", "quiz", "evaluation", "évaluation",
+    "corrige", "corrigé", "solution", "solutions", "test", "activite",
+    "activité", "entrainement", "entraînement"
+)
+
+
+def page_a_exclure(url):
+    chemin = urlparse(url).path.lower()
+    return any(mot in chemin for mot in MOTS_PAGES_A_EXCLURE)
+
+
+class ExtracteurHTMLCours(HTMLParser):
+    """Récupère le texte pédagogique et les liens de navigation d'une page."""
+    BALISES_BLOC = {
+        "p", "div", "section", "article", "h1", "h2", "h3", "h4",
+        "h5", "h6", "li", "br", "tr", "td", "th", "blockquote"
+    }
+    CONTENEURS_A_IGNORER = (
+        "exercise", "exercice", "quiz", "evaluation",
+        "solution", "correction", "answer"
+    )
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.morceaux = []
+        self.liens = []
+        self.ancre = None
+        self.ignorance = 0
+        self.pile_ignorance = []
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        classes = (attrs.get("class", "") + " " + attrs.get("id", "")).lower()
+        ignorer = tag in {"script", "style", "noscript", "svg", "iframe", "form"}
+        ignorer = ignorer or any(m in classes for m in self.CONTENEURS_A_IGNORER)
+        balises_vides = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+        if tag not in balises_vides:
+            self.pile_ignorance.append(ignorer)
+        if ignorer:
+            self.ignorance += 1
+
+        if tag == "a" and self.ignorance == 0:
+            self.ancre = {
+                "href": attrs.get("href", ""),
+                "rel": attrs.get("rel", ""),
+                "title": attrs.get("title", ""),
+                "texte": []
+            }
+        elif tag == "img" and self.ancre is not None:
+            alt = attrs.get("alt", "").strip()
+            if alt:
+                self.ancre["texte"].append(alt)
+
+        if tag in self.BALISES_BLOC and self.ignorance == 0:
+            self.morceaux.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag == "a" and self.ancre is not None:
+            texte = " ".join(self.ancre["texte"]).strip()
+            self.liens.append({
+                "href": self.ancre["href"],
+                "rel": self.ancre["rel"],
+                "title": self.ancre["title"],
+                "texte": texte
+            })
+            self.ancre = None
+        if tag in self.BALISES_BLOC and self.ignorance == 0:
+            self.morceaux.append("\n")
+        if self.pile_ignorance:
+            etait_ignore = self.pile_ignorance.pop()
+            if etait_ignore:
+                self.ignorance = max(0, self.ignorance - 1)
+
+    def handle_data(self, data):
+        texte = html.unescape(data).strip()
+        if not texte:
+            return
+        if self.ancre is not None:
+            self.ancre["texte"].append(texte)
+        if self.ignorance == 0:
+            self.morceaux.append(texte + " ")
+
+
+def telecharger_page_fasoeducation(url):
+    requete = Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (compatible; PrepaConcoursIA/1.0)",
+            "Accept": "text/html,application/xhtml+xml"
+        }
+    )
+    with urlopen(requete, timeout=20) as reponse:
+        contenu = reponse.read()
+        encodage = reponse.headers.get_content_charset() or "utf-8"
+    return contenu.decode(encodage, errors="replace")
+
+
+def nettoyer_texte_cours(texte):
+    lignes = [re.sub(r"\s+", " ", x).strip() for x in texte.splitlines()]
+    lignes = [x for x in lignes if x]
+    # Retire les répétitions immédiates dues aux cadres de navigation.
+    resultat = []
+    precedent = ""
+    for ligne in lignes:
+        if ligne != precedent:
+            resultat.append(ligne)
+        precedent = ligne
+    return "\n".join(resultat)
+
+
+def extraire_cours_fasoeducation(url_depart, limite_pages=80):
+    """Suit le bouton Suivant depuis le lien DÉMARRER fourni par l'administrateur."""
+    url_depart = (url_depart or "").strip()
+    parsed_depart = urlparse(url_depart)
+    if parsed_depart.scheme not in ("http", "https") or not parsed_depart.netloc:
+        raise ValueError("Saisis un lien HTTP(S) valide de FasoEducation.")
+    if parsed_depart.netloc.lower() not in ("fasoeducation.bf", "www.fasoeducation.bf"):
+        raise ValueError("Le lien doit provenir de fasoeducation.bf.")
+    if page_a_exclure(url_depart):
+        raise ValueError("Le lien fourni semble pointer vers un exercice, un quiz ou un corrigé. Utilise le lien DÉMARRER le cours.")
+
+    url_courante = url_depart
+    urls_vues = set()
+    pages = []
+    dossier_depart = parsed_depart.path.rsplit("/", 1)[0] + "/"
+    hote_depart = parsed_depart.netloc.lower().removeprefix("www.")
+
+    for numero in range(limite_pages):
+        url_courante = url_courante.split("#", 1)[0]
+        if url_courante in urls_vues:
+            break
+        urls_vues.add(url_courante)
+
+        source = telecharger_page_fasoeducation(url_courante)
+        parseur = ExtracteurHTMLCours()
+        parseur.feed(source)
+        texte = nettoyer_texte_cours("\n".join(parseur.morceaux))
+        # Les exercices peuvent être traversés uniquement pour retrouver le bouton
+        # Suivant, mais leur contenu n'est jamais ajouté au cours transmis à Gemini.
+        if texte and not page_a_exclure(url_courante):
+            pages.append(f"\n\n--- PAGE {len(pages) + 1} ---\n{texte}")
+
+        liens_suivants = []
+        for lien in parseur.liens:
+            href = (lien.get("href") or "").strip()
+            if not href or href.startswith(("#", "javascript:", "mailto:")):
+                continue
+            destination = urljoin(url_courante, href).split("#", 1)[0]
+            parsed_dest = urlparse(destination)
+            if parsed_dest.scheme not in ("http", "https"):
+                continue
+            if parsed_dest.netloc.lower().removeprefix("www.") != hote_depart:
+                continue
+            if not parsed_dest.path.startswith(dossier_depart):
+                continue
+            if destination in urls_vues:
+                continue
+            texte_lien = " ".join([
+                lien.get("texte", ""), lien.get("title", ""), lien.get("rel", "")
+            ]).lower()
+            texte_lien = unicodedata.normalize("NFKD", texte_lien)
+            texte_lien = "".join(c for c in texte_lien if not unicodedata.combining(c))
+            if "prev" in texte_lien or "precedent" in texte_lien or "back" in texte_lien:
+                continue
+            if "suivant" in texte_lien or "next" in texte_lien or "page suivante" in texte_lien or lien.get("rel", "").lower() == "next":
+                liens_suivants.append(destination)
+
+        # On suit le bouton Suivant jusqu'à ce qu'il n'existe plus : cela
+        # évite de s'arrêter sur une simple mention du mot « conclusion ».
+        if not liens_suivants:
+            break
+        url_courante = liens_suivants[0]
+
+    texte_complet = nettoyer_texte_cours("\n".join(pages))
+    if len(texte_complet) < 300:
+        raise ValueError("Trop peu de texte a été récupéré. Vérifie que le lien DÉMARRER ouvre bien le contenu du cours.")
+    return {
+        "texte": texte_complet[:60000],
+        "caracteres": len(texte_complet),
+        "pages": len(pages),
+        "url": url_depart
+    }
 
 
 def enregistrer_classement(chemin, matiere, type_document):
@@ -430,6 +624,97 @@ Retourne uniquement ce JSON :
     }
 
 
+
+def traiter_cours_fasoeducation(matiere, url, nombre_cible):
+    """Extrait le cours complet depuis son lien DÉMARRER et génère les QCM par lots."""
+    info = extraire_cours_fasoeducation(url)
+    parties_url = urlparse(url).path.rstrip("/").split("/")
+    nom = parties_url[-3] if len(parties_url) >= 3 else "Cours FasoEducation"
+    document = {
+        "titre": f"FasoEducation - {nom}",
+        "storage_path": url,
+        "texte_extrait": info["texte"]
+    }
+    nb_enregistrees = 0
+    nb_doublons = 0
+    nb_valides = 0
+    nb_lots = 0
+    erreurs = []
+    rejets_totaux = {}
+    max_lots = (nombre_cible + TAILLE_LOT - 1) // TAILLE_LOT + 3
+    barre = st.progress(0)
+    statut_ui = st.empty()
+
+    for index in range(1, max_lots + 1):
+        reste = nombre_cible - nb_enregistrees
+        quantite = min(TAILLE_LOT, reste)
+        if quantite <= 0:
+            break
+        prompt = f"""
+Tu es un spécialiste des concours directs du Burkina Faso.
+Matière : {matiere}
+Source : cours pédagogique extrait de FasoEducation.
+Objectif : crée jusqu'à {quantite} QCM nouveaux, différents des précédents.
+
+RÈGLES OBLIGATOIRES :
+- Utilise exclusivement les connaissances présentes dans le cours ci-dessous.
+- Le texte va de l'introduction à la conclusion.
+- Ignore tout exercice, activité, quiz, évaluation et corrigé s'il en reste dans le texte.
+- Crée des questions adaptées aux concours directs, précises et sans ambiguïté.
+- Ne répète pas les questions déjà produites dans les lots précédents.
+- Une question comporte 2 à 5 propositions plausibles.
+- bonne_reponse doit correspondre exactement à l'une des propositions.
+- L'explication doit être fondée sur le cours.
+- source_excerpt doit être une citation exacte et suffisamment longue du cours.
+- N'invente aucune information et ne force pas le nombre si le cours ne le permet pas.
+
+COURS COMPLET :
+{document['texte_extrait']}
+
+Retourne uniquement ce JSON :
+{{
+  "questions": [
+    {{
+      "question": "...",
+      "options": ["...", "..."],
+      "bonne_reponse": "...",
+      "explication": "...",
+      "source_excerpt": "...",
+      "statut_reponse": "confirmee"
+    }}
+  ]
+}}
+"""
+        statut_ui.info(f"Génération du lot {index}/{max_lots}…")
+        try:
+            resultat = appeler_gemini(prompt)
+            lot, rejets_lot = valider_questions_ia(resultat, matiere, document, "cours")
+            for raison, nombre in rejets_lot.items():
+                rejets_totaux[raison] = rejets_totaux.get(raison, 0) + nombre
+            nb_valides += len(lot)
+            nouvelles, doublons, _ = enregistrer_questions(lot)
+            nb_enregistrees += nouvelles
+            nb_doublons += doublons
+            nb_lots += 1
+        except Exception as e:
+            erreurs.append(f"Lot {index} : {e}")
+        barre.progress(min(index / max(1, max_lots), 1.0))
+
+    statut_ui.empty()
+    barre.empty()
+    return {
+        "document": document["titre"],
+        "pages": info["pages"],
+        "caracteres": info["caracteres"],
+        "cible": nombre_cible,
+        "valides": nb_valides,
+        "enregistrees": nb_enregistrees,
+        "doublons": nb_doublons,
+        "lots": nb_lots,
+        "erreurs": erreurs,
+        "rejets": rejets_totaux
+    }
+
 def enregistrer_questions(questions):
     db = get_db()
     enregistrees = 0
@@ -639,7 +924,49 @@ with st.sidebar:
                     st.error(f"Échec de l'envoi : {e}")
 
         st.divider()
-        st.subheader("2. Vérifier les documents")
+        st.subheader("2. Importer un cours depuis FasoEducation")
+        st.caption(
+            "Colle le lien du bouton DÉMARRER le cours. L'application suivra les boutons Suivant "
+            "dans le même dossier et ignorera les pages d'exercices, quiz et corrigés."
+        )
+        url_faso = st.text_input(
+            "Lien DÉMARRER le cours",
+            placeholder="https://fasoeducation.bf/.../co/nom_du_cours.html",
+            key="url_fasoeducation"
+        )
+        mat_faso = st.selectbox("Matière du cours", MATIERES, key="mat_fasoeducation")
+        nombre_faso = st.number_input(
+            "Nombre de QCM à générer", min_value=1, max_value=200,
+            value=20, step=1, key="nombre_fasoeducation"
+        )
+        if st.button("Extraire le cours et générer les QCM", use_container_width=True):
+            try:
+                with st.spinner("Lecture des pages du cours FasoEducation…"):
+                    bilan_faso = traiter_cours_fasoeducation(
+                        mat_faso, url_faso, int(nombre_faso)
+                    )
+                st.success(
+                    f"Importation terminée : {bilan_faso['enregistrees']} nouvelle(s) question(s) enregistrée(s)."
+                )
+                st.write(
+                    f"**Pages récupérées :** {bilan_faso['pages']}  |  "
+                    f"**Caractères extraits :** {bilan_faso['caracteres']}\n\n"
+                    f"**Questions valides :** {bilan_faso['valides']}  |  "
+                    f"**Enregistrées :** {bilan_faso['enregistrees']}  |  "
+                    f"**Doublons ignorés :** {bilan_faso['doublons']}  |  "
+                    f"**Lots traités :** {bilan_faso['lots']}"
+                )
+                if bilan_faso.get("rejets"):
+                    with st.expander("Détail des questions écartées"):
+                        for raison, total_rejets in bilan_faso["rejets"].items():
+                            st.write(f"- {raison} : **{total_rejets}**")
+                for erreur in bilan_faso["erreurs"]:
+                    st.error(erreur)
+            except Exception as e:
+                st.error(f"Importation impossible : {e}")
+
+        st.divider()
+        st.subheader("3. Vérifier les documents")
         mat_diag = st.selectbox(
             "Matière à diagnostiquer", MATIERES, key="mat_diag"
         )
@@ -670,7 +997,7 @@ with st.sidebar:
             st.caption("Aucun document classé dans cette matière.")
 
         st.divider()
-        st.subheader("3. Enrichir la banque de questions")
+        st.subheader("4. Enrichir la banque de questions")
         mat_gen = st.selectbox(
             "Matière à enrichir", MATIERES, key="mat_gen"
         )
@@ -749,7 +1076,7 @@ with st.sidebar:
             st.info("Aucun document classé dans cette matière.")
 
         st.divider()
-        st.subheader("4. État de la banque")
+        st.subheader("5. État de la banque")
         try:
             stats = compter_questions()
             for nom_matiere, total in stats.items():
