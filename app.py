@@ -7,6 +7,7 @@ import io
 import re
 import html
 import unicodedata
+from difflib import SequenceMatcher
 from html.parser import HTMLParser
 from urllib.request import Request, urlopen
 from urllib.parse import urljoin, urlparse
@@ -407,14 +408,18 @@ def charger_document_classe(chemin):
 
 
 def obtenir_questions_existantes(matiere):
+    """Récupère les questions et leurs bonnes réponses pour comparer les notions."""
     resultat = (
         get_db().table("questions")
-        .select("question")
+        .select("question,bonne_reponse")
         .eq("matiere", matiere)
         .limit(1000)
         .execute()
     )
-    return [x.get("question", "") for x in (resultat.data or [])]
+    return [
+        {"question": x.get("question", ""), "bonne_reponse": x.get("bonne_reponse", "")}
+        for x in (resultat.data or []) if x.get("question")
+    ]
 
 
 def normaliser_comparaison(texte):
@@ -422,6 +427,107 @@ def normaliser_comparaison(texte):
     texte = str(texte or "").lower()
     texte = re.sub(r"[^a-z0-9àâäçéèêëìîïôöùûüÿñæœ]+", "", texte)
     return texte
+
+
+MOTS_VIDES_QUESTIONS = {
+    "alors", "ainsi", "au", "aucun", "aucune", "aux", "avec", "avoir",
+    "ce", "ces", "cet", "cette", "comment", "dans", "de", "des", "du",
+    "elle", "elles", "en", "est", "et", "eux", "il", "ils", "la", "le",
+    "les", "leur", "leurs", "lors", "mais", "meme", "ne", "ni", "nos",
+    "notre", "nous", "on", "ou", "par", "pas", "pour", "qu", "que", "quel",
+    "quelle", "quelles", "quels", "qui", "sa", "se", "ses", "son", "sont",
+    "sur", "ta", "te", "tes", "ton", "tous", "tout", "tres", "un", "une",
+    "vers", "vos", "votre", "vous", "selon", "d apres", "apres", "a quelle",
+    "a quoi", "s appelait", "consistait", "permettait", "homme", "hommes",
+    "premiers", "premier", "afrique", "africain", "africaine"
+}
+
+
+def mots_cles_question(texte):
+    texte = unicodedata.normalize("NFKD", str(texte or "").lower())
+    texte = "".join(c for c in texte if not unicodedata.combining(c))
+    mots = re.findall(r"[a-z0-9]{3,}", texte)
+    return {mot for mot in mots if mot not in MOTS_VIDES_QUESTIONS}
+
+
+def questions_similaires(question_a, question_b):
+    """Compare la formulation et la réponse pour repérer une même notion reformulée."""
+    if isinstance(question_a, dict):
+        texte_a = str(question_a.get("question", ""))
+        reponse_a = str(question_a.get("bonne_reponse", ""))
+    else:
+        texte_a, reponse_a = str(question_a or ""), ""
+
+    if isinstance(question_b, dict):
+        texte_b = str(question_b.get("question", ""))
+        reponse_b = str(question_b.get("bonne_reponse", ""))
+    else:
+        texte_b, reponse_b = str(question_b or ""), ""
+
+    a = normaliser_comparaison(texte_a)
+    b = normaliser_comparaison(texte_b)
+    if not a or not b:
+        return False
+    if a == b or SequenceMatcher(None, a, b).ratio() >= 0.78:
+        return True
+
+    mots_a = mots_cles_question(texte_a)
+    mots_b = mots_cles_question(texte_b)
+    if not mots_a or not mots_b:
+        return False
+    communs = mots_a & mots_b
+    jaccard = len(communs) / len(mots_a | mots_b)
+    couverture = len(communs) / min(len(mots_a), len(mots_b))
+    if jaccard >= 0.52 and couverture >= 0.75:
+        return True
+
+    # Deux questions avec la même réponse précise et au moins un terme de sujet
+    # commun évaluent généralement la même connaissance (date, technique, espèce...).
+    rep_a = normaliser_comparaison(reponse_a)
+    rep_b = normaliser_comparaison(reponse_b)
+    texte_a_normalise = normaliser_comparaison(texte_a)
+    texte_b_normalise = normaliser_comparaison(texte_b)
+    if rep_a and rep_a == rep_b and len(rep_a) >= 5 and len(communs) >= 1:
+        return True
+    # Une réponse peut apparaître dans la formulation de l'autre question
+    # (ex. question sur l'Holocène et question demandant son nom).
+    if rep_a and len(rep_a) >= 5 and rep_a in texte_b_normalise:
+        return True
+    if rep_b and len(rep_b) >= 5 and rep_b in texte_a_normalise:
+        return True
+    return False
+
+
+def filtrer_doublons_semantiques(questions, questions_deja_connues):
+    """Écarte les questions qui répètent une notion déjà présente, même reformulée."""
+    references = [str(q).strip() for q in questions_deja_connues if str(q).strip()]
+    retenues = []
+    doublons = 0
+    for question in questions:
+        if any(questions_similaires(question, ancienne) for ancienne in references):
+            doublons += 1
+            continue
+        retenues.append(question)
+        references.append(question)
+    return retenues, doublons
+
+
+def formater_questions_a_eviter(questions, limite=60):
+    """Prépare une liste courte des questions déjà posées à transmettre à Gemini."""
+    uniques = []
+    vues = set()
+    for question in questions:
+        if isinstance(question, dict):
+            texte = str(question.get("question", "") or "").strip()
+        else:
+            texte = str(question or "").strip()
+        cle = normaliser_comparaison(texte)
+        if texte and cle and cle not in vues:
+            vues.add(cle)
+            uniques.append(texte.replace("\n", " ")[:220])
+    if not uniques:
+        return "Aucune question déjà enregistrée."
+    return "\n".join(f"- {q}" for q in uniques[-limite:])
 
 
 def valider_questions_ia(resultat, matiere, document, type_document):
@@ -517,6 +623,8 @@ def traiter_document(matiere, chemin, nombre_cible):
             except Exception:
                 pass
 
+    questions_deja_connues = obtenir_questions_existantes(matiere)
+    nb_doublons_semantiques = 0
     nb_enregistrees = 0
     nb_doublons = 0
     nb_confirmations_mises_a_jour = 0
@@ -569,6 +677,9 @@ RÈGLES OBLIGATOIRES :
 - Pour une ANNALE, extrais les QCM existants sans en inventer ni changer leur sens.
   Conserve exactement les propositions réellement présentes dans le sujet.
 - Pour un COURS, crée des questions nouvelles, fidèles au cours, sans répétition.
+- Ne reformule pas une question de la liste « QUESTIONS DÉJÀ PRÉSENTES » : choisis une autre notion du cours.
+- Deux questions qui testent le même fait, la même date, la même technique ou la même définition sont des doublons, même si leurs mots changent.
+- Répartis les questions entre différentes parties et connaissances du cours ; ne produis pas plusieurs variantes d'une seule phrase.
 - Une question peut avoir de 2 à 5 propositions selon le document.
 - Ne crée jamais de proposition absente du document pour compléter artificiellement.
 - bonne_reponse doit correspondre à l'une des propositions.
@@ -581,6 +692,9 @@ RÈGLES OBLIGATOIRES :
 
 DOCUMENT PRINCIPAL ({document['titre']}) :
 {document['texte_extrait']}
+
+QUESTIONS DÉJÀ PRÉSENTES DANS LA BANQUE (à ne pas répéter pour un cours) :
+{formater_questions_a_eviter(questions_deja_connues) if type_document == "cours" else "Extraction d'annale : conserver les questions du sujet."}
 
 CORRIGÉS DISPONIBLES (à utiliser seulement pour confirmer les réponses) :
 {contexte_corriges if contexte_corriges else "Aucun corrigé classé pour cette matière."}
@@ -605,6 +719,10 @@ Retourne uniquement ce JSON :
             lot, rejets_lot = valider_questions_ia(
                 resultat, matiere, document, type_document
             )
+            if type_document == "cours":
+                lot, doublons_sem = filtrer_doublons_semantiques(lot, questions_deja_connues)
+                nb_doublons_semantiques += doublons_sem
+                questions_deja_connues.extend(lot)
             for raison, nombre in rejets_lot.items():
                 rejets_totaux[raison] = rejets_totaux.get(raison, 0) + nombre
             nb_valides += len(lot)
@@ -624,6 +742,7 @@ Retourne uniquement ce JSON :
         "valides": nb_valides,
         "enregistrees": nb_enregistrees,
         "doublons": nb_doublons,
+        "doublons_semantiques": nb_doublons_semantiques,
         "confirmations_mises_a_jour": nb_confirmations_mises_a_jour,
         "lots": nb_lots,
         "erreurs": erreurs_lots,
@@ -644,6 +763,8 @@ def traiter_cours_fasoeducation(matiere, url, nombre_cible):
         "storage_path": url,
         "texte_extrait": info["texte"]
     }
+    questions_deja_connues = obtenir_questions_existantes(matiere)
+    nb_doublons_semantiques = 0
     nb_enregistrees = 0
     nb_doublons = 0
     nb_valides = 0
@@ -670,12 +791,17 @@ RÈGLES OBLIGATOIRES :
 - Le texte va de l'introduction à la conclusion.
 - Ignore tout exercice, activité, quiz, évaluation et corrigé s'il en reste dans le texte.
 - Crée des questions adaptées aux concours directs, précises et sans ambiguïté.
-- Ne répète pas les questions déjà produites dans les lots précédents.
+- Ne répète aucune question déjà enregistrée dans la banque ni aucune question déjà produite pendant cet import.
+- Ne crée pas plusieurs formulations qui testent la même connaissance, même si les phrases sont différentes.
+- Répartis les questions entre les différentes notions du cours ; privilégie une notion nouvelle plutôt qu'une reformulation.
 - Une question comporte 2 à 5 propositions plausibles.
 - bonne_reponse doit correspondre exactement à l'une des propositions.
 - L'explication doit être fondée sur le cours.
 - source_excerpt doit être une citation exacte et suffisamment longue du cours.
 - N'invente aucune information et ne force pas le nombre si le cours ne le permet pas.
+
+QUESTIONS DÉJÀ PRÉSENTES DANS LA BANQUE (ne pas les reprendre ni les reformuler) :
+{formater_questions_a_eviter(questions_deja_connues)}
 
 COURS COMPLET :
 {document['texte_extrait']}
@@ -698,6 +824,9 @@ Retourne uniquement ce JSON :
         try:
             resultat = appeler_gemini(prompt)
             lot, rejets_lot = valider_questions_ia(resultat, matiere, document, "cours")
+            lot, doublons_sem = filtrer_doublons_semantiques(lot, questions_deja_connues)
+            nb_doublons_semantiques += doublons_sem
+            questions_deja_connues.extend(lot)
             for raison, nombre in rejets_lot.items():
                 rejets_totaux[raison] = rejets_totaux.get(raison, 0) + nombre
             nb_valides += len(lot)
@@ -719,6 +848,7 @@ Retourne uniquement ce JSON :
         "valides": nb_valides,
         "enregistrees": nb_enregistrees,
         "doublons": nb_doublons,
+        "doublons_semantiques": nb_doublons_semantiques,
         "lots": nb_lots,
         "erreurs": erreurs,
         "rejets": rejets_totaux
@@ -774,7 +904,27 @@ def recuperer_questions(matiere, nombre):
             f"pour {matiere}. Il en faut au moins {nombre}. "
             "L'administrateur doit enrichir cette matière."
         )
-    return random.sample(banque, nombre)
+
+    # On mélange d'abord la banque, puis on retient une seule question par notion
+    # suffisamment proche. Cela évite de remplir un examen de reformulations.
+    candidates = banque[:]
+    random.shuffle(candidates)
+    selection = []
+    for candidate in candidates:
+        question = candidate.get("question", "")
+        if any(questions_similaires(question, deja.get("question", "")) for deja in selection):
+            continue
+        selection.append(candidate)
+        if len(selection) == nombre:
+            return selection
+
+    raise ValueError(
+        f"La banque contient {len(banque)} questions pour {matiere}, mais seulement "
+        f"{len(selection)} questions suffisamment différentes ont été trouvées. "
+        f"Il en faut {nombre} pour cet examen. La banque contient trop de questions "
+        "qui évaluent les mêmes notions. Ajoute des cours portant sur d'autres parties "
+        "du programme avant de relancer l'examen."
+    )
 
 
 def compter_questions():
@@ -962,7 +1112,8 @@ with st.sidebar:
                     f"**Caractères extraits :** {bilan_faso['caracteres']}\n\n"
                     f"**Questions valides :** {bilan_faso['valides']}  |  "
                     f"**Enregistrées :** {bilan_faso['enregistrees']}  |  "
-                    f"**Doublons ignorés :** {bilan_faso['doublons']}  |  "
+                    f"**Doublons exacts ignorés :** {bilan_faso['doublons']}  |  "
+                    f"**Doublons de notion écartés :** {bilan_faso['doublons_semantiques']}  |  "
                     f"**Lots traités :** {bilan_faso['lots']}"
                 )
                 if bilan_faso.get("rejets"):
@@ -1061,8 +1212,8 @@ with st.sidebar:
                         st.write(
                             f"**Document :** {bilan['document']}\n"
                             f"**Cible :** {bilan['cible']}  |  **Questions valides reçues :** {bilan['valides']}\n"
-                            f"**Enregistrées :** {bilan['enregistrees']}  |  **Doublons ignorés :** {bilan['doublons']}\n"
-                            f"**Lots traités :** {bilan['lots']}"
+                            f"**Enregistrées :** {bilan['enregistrees']}  |  **Doublons exacts ignorés :** {bilan['doublons']}\n"
+                            f"**Doublons de notion écartés :** {bilan.get('doublons_semantiques', 0)}  |  **Lots traités :** {bilan['lots']}"
                         )
                         if (
                             (bilan["type"] == "annale" and bilan["valides"] < bilan["cible"])
