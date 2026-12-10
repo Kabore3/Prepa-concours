@@ -78,11 +78,17 @@ def normaliser_texte(texte):
     return texte.strip()
 
 
+class ErreurGeminiArret(RuntimeError):
+    """Erreur qui impose l'arrêt des lots pour éviter des appels inutiles."""
+
+
 def appeler_gemini(prompt):
     client = get_gemini()
     derniere_erreur = None
 
-    for tentative in range(3):
+    # Deux tentatives maximum pour les indisponibilités serveur (503, etc.).
+    # Une erreur de quota (429) provoque un arrêt immédiat, sans nouvel essai.
+    for tentative in range(2):
         try:
             response = client.models.generate_content(
                 model=MODEL,
@@ -96,26 +102,43 @@ def appeler_gemini(prompt):
             if not response.text:
                 raise ValueError("Gemini a retourné une réponse vide.")
             return json.loads(response.text)
+
         except Exception as e:
             derniere_erreur = e
             message = str(e).lower()
-            temporaire = any(x in message for x in [
-                "503", "unavailable", "high demand", "429",
-                "resource_exhausted", "500", "502", "504",
-                "internal server error"
+
+            quota_depasse = any(x in message for x in [
+                "429", "resource_exhausted", "quota exceeded",
+                "generate_requests_per_day", "requests per day limit"
             ])
-            if not temporaire or tentative == 2:
-                raise RuntimeError(
-                    f"Erreur Gemini : {derniere_erreur}"
-                )
-            attente = 2 ** (tentative + 1)
+            if quota_depasse:
+                raise ErreurGeminiArret(
+                    "Quota gratuit Gemini atteint (429). "
+                    "L'importation est arrêtée immédiatement. "
+                    "Attends le renouvellement du quota avant de réessayer."
+                ) from e
+
+            indisponible = any(x in message for x in [
+                "503", "unavailable", "high demand",
+                "500", "502", "504", "internal server error"
+            ])
+            if not indisponible:
+                raise RuntimeError(f"Erreur Gemini : {e}") from e
+
+            if tentative == 1:
+                raise ErreurGeminiArret(
+                    "Gemini reste indisponible (erreur serveur 503/5xx). "
+                    "L'importation est arrêtée pour éviter de multiplier les appels."
+                ) from e
+
+            attente = 3
             st.warning(
-                f"Gemini est momentanément indisponible. "
-                f"Nouvelle tentative dans {attente} secondes..."
+                "Gemini est momentanément indisponible. "
+                f"Une dernière tentative sera faite dans {attente} secondes..."
             )
             time.sleep(attente)
 
-    raise RuntimeError(str(derniere_erreur))
+    raise ErreurGeminiArret(f"Gemini indisponible : {derniere_erreur}")
 
 
 def lister_pdf_storage():
@@ -731,6 +754,11 @@ Retourne uniquement ce JSON :
             nb_doublons += doublons
             nb_confirmations_mises_a_jour += confirmations
             nb_lots += 1
+        except ErreurGeminiArret as e:
+            erreurs_lots.append(f"Lot {index} : {e}")
+            # Ne jamais passer au lot suivant après un quota dépassé
+            # ou une indisponibilité persistante de Gemini.
+            break
         except Exception as e:
             erreurs_lots.append(f"Lot {index} : {e}")
         barre.progress(min(index / max(1, max_lots), 1.0))
@@ -834,6 +862,10 @@ Retourne uniquement ce JSON :
             nb_enregistrees += nouvelles
             nb_doublons += doublons
             nb_lots += 1
+        except ErreurGeminiArret as e:
+            erreurs.append(f"Lot {index} : {e}")
+            # Arrêt immédiat : aucun autre appel Gemini pour ce cours.
+            break
         except Exception as e:
             erreurs.append(f"Lot {index} : {e}")
         barre.progress(min(index / max(1, max_lots), 1.0))
