@@ -194,7 +194,14 @@ class ExtracteurHTMLCours(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
-        classes = (attrs.get("class", "") + " " + attrs.get("id", "")).lower()
+
+        # Certains attributs HTML peuvent être présents sans valeur (None).
+        # On les normalise en chaînes pour éviter les erreurs .strip()/.lower().
+        def attribut(nom):
+            valeur = attrs.get(nom)
+            return valeur if isinstance(valeur, str) else ""
+
+        classes = (attribut("class") + " " + attribut("id")).lower()
         ignorer = tag in {"script", "style", "noscript", "svg", "iframe", "form"}
         ignorer = ignorer or any(m in classes for m in self.CONTENEURS_A_IGNORER)
         balises_vides = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
@@ -205,13 +212,13 @@ class ExtracteurHTMLCours(HTMLParser):
 
         if tag == "a" and self.ignorance == 0:
             self.ancre = {
-                "href": attrs.get("href", ""),
-                "rel": attrs.get("rel", ""),
-                "title": attrs.get("title", ""),
+                "href": attribut("href"),
+                "rel": attribut("rel"),
+                "title": attribut("title"),
                 "texte": []
             }
         elif tag == "img" and self.ancre is not None:
-            alt = attrs.get("alt", "").strip()
+            alt = attribut("alt").strip()
             if alt:
                 self.ancre["texte"].append(alt)
 
@@ -319,14 +326,16 @@ def extraire_cours_fasoeducation(url_depart, limite_pages=80):
                 continue
             if destination in urls_vues:
                 continue
-            texte_lien = " ".join([
-                lien.get("texte", ""), lien.get("title", ""), lien.get("rel", "")
-            ]).lower()
+            texte_lien = " ".join(
+                valeur if isinstance(valeur, str) else ""
+                for valeur in (lien.get("texte"), lien.get("title"), lien.get("rel"))
+            ).lower()
             texte_lien = unicodedata.normalize("NFKD", texte_lien)
             texte_lien = "".join(c for c in texte_lien if not unicodedata.combining(c))
             if "prev" in texte_lien or "precedent" in texte_lien or "back" in texte_lien:
                 continue
-            if "suivant" in texte_lien or "next" in texte_lien or "page suivante" in texte_lien or lien.get("rel", "").lower() == "next":
+            rel_lien = lien.get("rel") if isinstance(lien.get("rel"), str) else ""
+            if "suivant" in texte_lien or "next" in texte_lien or "page suivante" in texte_lien or rel_lien.lower() == "next":
                 liens_suivants.append(destination)
 
         # On suit le bouton Suivant jusqu'à ce qu'il n'existe plus : cela
