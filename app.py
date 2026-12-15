@@ -474,16 +474,16 @@ def mots_cles_question(texte):
 
 
 def questions_similaires(question_a, question_b):
-    """Compare la formulation et la réponse pour repérer une même notion reformulée."""
+    """Repère les doublons probables sans confondre deux questions du même chapitre."""
     if isinstance(question_a, dict):
-        texte_a = str(question_a.get("question", ""))
-        reponse_a = str(question_a.get("bonne_reponse", ""))
+        texte_a = str(question_a.get("question", "") or "")
+        reponse_a = str(question_a.get("bonne_reponse", "") or "")
     else:
         texte_a, reponse_a = str(question_a or ""), ""
 
     if isinstance(question_b, dict):
-        texte_b = str(question_b.get("question", ""))
-        reponse_b = str(question_b.get("bonne_reponse", ""))
+        texte_b = str(question_b.get("question", "") or "")
+        reponse_b = str(question_b.get("bonne_reponse", "") or "")
     else:
         texte_b, reponse_b = str(question_b or ""), ""
 
@@ -491,39 +491,53 @@ def questions_similaires(question_a, question_b):
     b = normaliser_comparaison(texte_b)
     if not a or not b:
         return False
-    if a == b or SequenceMatcher(None, a, b).ratio() >= 0.78:
+
+    # 1) Même formulation ou reformulation presque identique.
+    if a == b or SequenceMatcher(None, a, b).ratio() >= 0.88:
         return True
 
     mots_a = mots_cles_question(texte_a)
     mots_b = mots_cles_question(texte_b)
     if not mots_a or not mots_b:
         return False
+
     communs = mots_a & mots_b
-    jaccard = len(communs) / len(mots_a | mots_b)
-    couverture = len(communs) / min(len(mots_a), len(mots_b))
-    if jaccard >= 0.52 and couverture >= 0.75:
+    jaccard = len(communs) / max(1, len(mots_a | mots_b))
+    couverture = len(communs) / max(1, min(len(mots_a), len(mots_b)))
+
+    # 2) Les deux formulations partagent presque tous leurs termes importants.
+    if len(communs) >= 3 and jaccard >= 0.62 and couverture >= 0.80:
         return True
 
-    # Deux questions avec la même réponse précise et au moins un terme de sujet
-    # commun évaluent généralement la même connaissance (date, technique, espèce...).
+    # 3) Même réponse précise ET vocabulaire de sujet réellement partagé.
+    # La réponse seule ne suffit jamais : deux questions différentes peuvent
+    # légitimement avoir la même réponse.
     rep_a = normaliser_comparaison(reponse_a)
     rep_b = normaliser_comparaison(reponse_b)
-    texte_a_normalise = normaliser_comparaison(texte_a)
-    texte_b_normalise = normaliser_comparaison(texte_b)
-    if rep_a and rep_a == rep_b and len(rep_a) >= 5 and len(communs) >= 1:
+    if (rep_a and rep_a == rep_b and len(rep_a) >= 6
+            and len(communs) >= 2 and couverture >= 0.55):
         return True
-    # Une réponse peut apparaître dans la formulation de l'autre question
-    # (ex. question sur l'Holocène et question demandant son nom).
-    if rep_a and len(rep_a) >= 5 and rep_a in texte_b_normalise:
+
+    # 4) Une réponse complète est reprise dans l'autre question : cas fréquent
+    # lorsqu'une question reformule directement le fait demandé par l'autre.
+    if (rep_a and len(rep_a) >= 9 and rep_a in b and len(communs) >= 2):
         return True
-    if rep_b and len(rep_b) >= 5 and rep_b in texte_a_normalise:
+    if (rep_b and len(rep_b) >= 9 and rep_b in a and len(communs) >= 2):
         return True
+
     return False
 
 
 def filtrer_doublons_semantiques(questions, questions_deja_connues):
-    """Écarte les questions qui répètent une notion déjà présente, même reformulée."""
-    references = [str(q).strip() for q in questions_deja_connues if str(q).strip()]
+    """Écarte les doublons en comparant les questions ET leurs bonnes réponses."""
+    references = []
+    for q in questions_deja_connues:
+        if isinstance(q, dict):
+            if str(q.get("question", "") or "").strip():
+                references.append(q)
+        elif str(q or "").strip():
+            references.append(str(q).strip())
+
     retenues = []
     doublons = 0
     for question in questions:
@@ -937,14 +951,15 @@ def recuperer_questions(matiere, nombre):
             "L'administrateur doit enrichir cette matière."
         )
 
-    # On mélange d'abord la banque, puis on retient une seule question par notion
-    # suffisamment proche. Cela évite de remplir un examen de reformulations.
+    # On mélange les questions pour varier les examens, mais la comparaison
+    # utilise aussi les bonnes réponses (pas seulement les formulations).
+    # Le filtre est volontairement moins agressif qu'avant : deux questions
+    # d'un même chapitre ne sont pas automatiquement considérées identiques.
     candidates = banque[:]
     random.shuffle(candidates)
     selection = []
     for candidate in candidates:
-        question = candidate.get("question", "")
-        if any(questions_similaires(question, deja.get("question", "")) for deja in selection):
+        if any(questions_similaires(candidate, deja) for deja in selection):
             continue
         selection.append(candidate)
         if len(selection) == nombre:
