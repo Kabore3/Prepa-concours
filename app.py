@@ -461,8 +461,12 @@ MOTS_VIDES_QUESTIONS = {
     "quelle", "quelles", "quels", "qui", "sa", "se", "ses", "son", "sont",
     "sur", "ta", "te", "tes", "ton", "tous", "tout", "tres", "un", "une",
     "vers", "vos", "votre", "vous", "selon", "d apres", "apres", "a quelle",
-    "a quoi", "s appelait", "consistait", "permettait", "homme", "hommes",
-    "premiers", "premier", "afrique", "africain", "africaine"
+    "a quoi", "quoi", "s appelait", "consistait", "permettait", "homme", "hommes",
+    "premiers", "premier", "afrique", "africain", "africaine",
+    # Termes de formulation qui gonflent artificiellement la ressemblance.
+    "precisement", "systeme", "utilise", "utilisee", "utilises", "utilisees",
+    "fabriquer", "fabrique", "fabriquee", "fabriques", "fabriquees",
+    "permettre", "permet", "sert", "servait", "autre", "majeur", "majeure"
 }
 
 
@@ -505,8 +509,11 @@ def questions_similaires(question_a, question_b):
     jaccard = len(communs) / max(1, len(mots_a | mots_b))
     couverture = len(communs) / max(1, min(len(mots_a), len(mots_b)))
 
-    # 2) Les deux formulations partagent presque tous leurs termes importants.
-    if len(communs) >= 3 and jaccard >= 0.62 and couverture >= 0.80:
+    # 2) Même notion malgré une formulation différente.
+    # On exige plusieurs mots de contenu communs et une forte couverture
+    # de la question la plus courte. Le seuil de Jaccard est un peu plus
+    # souple pour reconnaître les reformulations qui ajoutent des précisions.
+    if len(communs) >= 3 and jaccard >= 0.55 and couverture >= 0.75:
         return True
 
     # 3) Même réponse précise ET vocabulaire de sujet réellement partagé.
@@ -951,10 +958,10 @@ def recuperer_questions(matiere, nombre):
             "L'administrateur doit enrichir cette matière."
         )
 
-    # On mélange les questions pour varier les examens, mais la comparaison
-    # utilise aussi les bonnes réponses (pas seulement les formulations).
-    # Le filtre est volontairement moins agressif qu'avant : deux questions
-    # d'un même chapitre ne sont pas automatiquement considérées identiques.
+    # On mélange les questions pour varier les examens. La comparaison tient
+    # compte de la formulation, des mots de contenu et de la bonne réponse.
+    # Deux questions du même chapitre restent acceptées si elles évaluent
+    # des connaissances distinctes.
     candidates = banque[:]
     random.shuffle(candidates)
     selection = []
